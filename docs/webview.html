@@ -144,7 +144,7 @@
                     <tr><td>Input</td><td>Pointer move/press/release, wheel and key events are forwarded into the browser by the host. The webview takes focus on press; focusing another control gives it back.</td></tr>
                     <tr><td>Threading</td><td>CEF paints on its own UI thread. Frames are copied into a per-element buffer there and uploaded to the GPU on Donkeh&rsquo;s render thread, where the OpenGL context is current.</td></tr>
                     <tr><td>Lifecycle</td><td>One browser per element, created on the first frame where the element has a <code>src</code>. Browsers are disposed when their element leaves the tree; CEF is shut down when the window closes.</td></tr>
-                    <tr><td>Platform</td><td>Desktop only. Android has no WebView-to-GLES texture bridge, and the browser host mirrors the tree to real DOM, where a native <code>iframe</code> is the right tool.</td></tr>
+                    <tr><td>Platform</td><td>Windows desktop only. CefSharp ships native binaries for Windows alone, so on macOS and Linux the element renders as an empty box and never loads CEF — the rest of the app is unaffected. Android has no WebView-to-GLES texture bridge, and the browser host mirrors the tree to real DOM, where a native <code>iframe</code> is the right tool.</td></tr>
                 </tbody>
             </table>
         </div>

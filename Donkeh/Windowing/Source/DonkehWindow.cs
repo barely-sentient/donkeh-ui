@@ -1,9 +1,11 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Numerics;
-using CefEventFlags = CefSharp.CefEventFlags;
-using CefKeyEventType = CefSharp.KeyEventType;
-using CefMouseButton = CefSharp.MouseButtonType;
+// Deliberately no CefSharp usings here: CefSharp.Core is absent from macOS/
+// Linux app output, so any CefSharp type token in this always-loaded class
+// would fail JIT compilation of the enclosing method on those platforms
+// (input handling included) before the webview branch could be skipped.
+// WebViewHost owns every CefSharp reference behind int/Silk parameters.
 using Donkeh.Data;
 using Donkeh.Data.Dom;
 using Donkeh.Hosting;
@@ -1965,43 +1967,39 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
         return false;
     }
 
-    /// <summary>Translates Donkeh input state into CEF event modifiers.</summary>
-    private static CefEventFlags GetCefModifiers()
+    /// <summary>Translates Donkeh input state into webview event modifier bits.</summary>
+    /// <remarks>
+    /// Bits match CefSharp's event flags numerically but are plain ints here:
+    /// this class must never reference CefSharp types (see the usings note).
+    /// </remarks>
+    private static int GetWebViewModifiers()
     {
-        var flags = CefEventFlags.None;
+        var flags = 0;
 
-        if (InputState.Control) flags |= CefEventFlags.ControlDown;
-        if (InputState.Shift) flags |= CefEventFlags.ShiftDown;
-        if (InputState.Alt) flags |= CefEventFlags.AltDown;
-        if (InputState.Left) flags |= CefEventFlags.LeftMouseButton;
-        if (InputState.Middle) flags |= CefEventFlags.MiddleMouseButton;
-        if (InputState.Right) flags |= CefEventFlags.RightMouseButton;
+        if (InputState.Control) flags |= WebViewHost.ModifiersControl;
+        if (InputState.Shift) flags |= WebViewHost.ModifiersShift;
+        if (InputState.Alt) flags |= WebViewHost.ModifiersAlt;
+        if (InputState.Left) flags |= WebViewHost.ModifiersLeftButton;
+        if (InputState.Middle) flags |= WebViewHost.ModifiersMiddleButton;
+        if (InputState.Right) flags |= WebViewHost.ModifiersRightButton;
 
         return flags;
     }
 
-    /// <summary>Translates keyboard modifier state into CEF event modifiers.</summary>
-    private static CefEventFlags GetCefKeyModifiers(bool control, bool shift, bool alt)
+    /// <summary>Translates keyboard modifier state into webview event modifier bits.</summary>
+    private static int GetWebViewKeyModifiers(bool control, bool shift, bool alt)
     {
-        var flags = CefEventFlags.None;
+        var flags = 0;
 
-        if (control) flags |= CefEventFlags.ControlDown;
-        if (shift) flags |= CefEventFlags.ShiftDown;
-        if (alt) flags |= CefEventFlags.AltDown;
-        if (InputState.Left) flags |= CefEventFlags.LeftMouseButton;
-        if (InputState.Middle) flags |= CefEventFlags.MiddleMouseButton;
-        if (InputState.Right) flags |= CefEventFlags.RightMouseButton;
+        if (control) flags |= WebViewHost.ModifiersControl;
+        if (shift) flags |= WebViewHost.ModifiersShift;
+        if (alt) flags |= WebViewHost.ModifiersAlt;
+        if (InputState.Left) flags |= WebViewHost.ModifiersLeftButton;
+        if (InputState.Middle) flags |= WebViewHost.ModifiersMiddleButton;
+        if (InputState.Right) flags |= WebViewHost.ModifiersRightButton;
 
         return flags;
     }
-
-    /// <summary>Maps a Silk.NET mouse button to a CEF button.</summary>
-    private static CefMouseButton ToCefButton(MouseButton button) => button switch
-    {
-        MouseButton.Middle => CefMouseButton.Middle,
-        MouseButton.Right => CefMouseButton.Right,
-        _ => CefMouseButton.Left
-    };
 
     /// <summary>Reads a float attribute with an invariant fallback.</summary>
     private static float ReadFloatAttribute(ElementNode element, string name, float fallback)
@@ -6269,7 +6267,7 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
                 webView,
                 (int)MathF.Round(webX * dpi),
                 (int)MathF.Round(webY * dpi),
-                GetCefModifiers(),
+                GetWebViewModifiers(),
                 leave: false);
             return;
         }
@@ -6874,8 +6872,8 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
                 webView,
                 (int)MathF.Round(webX * dpi),
                 (int)MathF.Round(webY * dpi),
-                GetCefModifiers(),
-                ToCefButton(button),
+                GetWebViewModifiers(),
+                button,
                 up: false,
                 clickCount: 1);
             Focus(webView, focusVisible: false);
@@ -7185,8 +7183,8 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
                 pressed,
                 (int)MathF.Round(webX * dpi),
                 (int)MathF.Round(webY * dpi),
-                GetCefModifiers(),
-                ToCefButton(button),
+                GetWebViewModifiers(),
+                button,
                 up: true,
                 clickCount: 1);
 
@@ -7649,7 +7647,7 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
                 webView,
                 (int)MathF.Round(webX * dpi),
                 (int)MathF.Round(webY * dpi),
-                GetCefModifiers(),
+                GetWebViewModifiers(),
                 vertical,
                 horizontal);
             return;
@@ -8272,12 +8270,15 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
     /// <para>Order of handling:</para>
     /// <list type="bullet">
     /// <item><description>
-    /// <c>Ctrl+Shift+I</c> and <c>F12</c> toggle devtools when enabled.
+    /// <c>Ctrl+Shift+I</c> and <c>F12</c> toggle devtools when enabled
+    /// (<c>⌘Option+I</c> on macOS).
     /// </description></item>
     /// <item><description>
     /// <c>Ctrl+C</c> and <c>Ctrl+X</c> run selection commands and consume the key
     /// only when they actually had something to act on; <c>Ctrl+A</c> always
-    /// selects all text.
+    /// selects all text. On macOS the same commands listen to Command instead
+    /// of Ctrl (<c>⌘C</c>, <c>⌘X</c>, <c>⌘A</c>), matching every other macOS
+    /// text field; see <see cref="PlatformShortcuts"/>.
     /// </description></item>
     /// <item><description>
     /// With no focused element, nothing further happens.
@@ -8289,7 +8290,7 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
     /// </description></item>
     /// <item><description>
     /// <c>Ctrl+V</c> on a text control prefers a <c>paste</c> handler, otherwise
-    /// normalizes the clipboard text and inserts it.
+    /// normalizes the clipboard text and inserts it (<c>⌘V</c> on macOS).
     /// </description></item>
     /// <item><description>
     /// A focused <c>select</c> handles arrows, Enter/Space and Escape to navigate
@@ -8298,7 +8299,9 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
     /// <item><description>
     /// Backspace, Delete, arrows, Home/End, PageUp/PageDown, Enter, Escape and Tab
     /// edit text, commit or move focus, with Ctrl switching between character and
-    /// word steps and Shift extending the selection.
+    /// word steps and Shift extending the selection. On macOS Option takes the
+    /// word-step role, Command+arrows move to line/buffer edges and
+    /// Command+Backspace deletes to the line start, as in native text fields.
     /// </description></item>
     /// <item><description>
     /// A held editing or navigation key auto-repeats after the usual OS delay and
@@ -8348,8 +8351,19 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
             modifiers |= KeyModifiers.Meta;
         }
 
+        // Shortcut chords follow the platform: Command+C/V/X/A on macOS,
+        // Ctrl+C/V/X/A elsewhere (see PlatformShortcuts). The keydown handler
+        // below still receives the physical modifiers, so applications can
+        // tell ⌘C (Meta+C) from Ctrl+C themselves.
+        var isMacOS = OperatingSystem.IsMacOS();
+        var shortcut = PlatformShortcuts.ShortcutHeld(control, meta, isMacOS);
+        var wordStep = PlatformShortcuts.WordStepHeld(control, alt, isMacOS);
+        InputState.Meta = meta;
+        InputState.Control = control;
+
         if (_settings.EnableDevTools
-            && ((key == Key.I && control && shift) || key == Key.F12))
+            && ((key == Key.I && PlatformShortcuts.DevToolsHeld(control, shift, alt, meta, isMacOS))
+                || key == Key.F12))
         {
             ToggleDevTools();
             return;
@@ -8359,23 +8373,23 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
         {
             _webViewHost.SendKey(
                 _webViewFocused,
-                CefKeyEventType.RawKeyDown,
+                WebViewHost.KeyEventRawKeyDown,
                 WebViewHost.ToVirtualKey(key),
-                GetCefKeyModifiers(control, shift, alt));
+                GetWebViewKeyModifiers(control, shift, alt));
             return;
         }
 
-        if (control && key == Key.C && CopySelection(keyboard))
+        if (shortcut && key == Key.C && CopySelection(keyboard))
         {
             return;
         }
 
-        if (control && key == Key.X && CutSelection(keyboard))
+        if (shortcut && key == Key.X && CutSelection(keyboard))
         {
             return;
         }
 
-        if (control && key == Key.A)
+        if (shortcut && key == Key.A)
         {
             SelectAllText();
             return;
@@ -8392,7 +8406,7 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
         // while still letting a handler tell Ctrl+C from C.
         Invoke(_focused, "keydown", KeyChord.Format(key.ToString(), modifiers), modifiers, isRepeat);
 
-        if (key == Key.V && control && IsTextControl(_focused))
+        if (key == Key.V && shortcut && IsTextControl(_focused))
         {
             var text = keyboard.ClipboardText;
 
@@ -8539,6 +8553,12 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
         {
             case Key.Up:
             case Key.Down:
+                // ⌘Up/⌘Down jumps to the buffer edge on macOS.
+                if (isMacOS && meta && MoveCaretToBufferEdge(key == Key.Down, shift))
+                {
+                    return;
+                }
+
                 if (!control)
                 {
                     if (MoveCaretVertically(key == Key.Down, shift))
@@ -8556,6 +8576,11 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
 
             case Key.PageUp:
             case Key.PageDown:
+                if (isMacOS && meta && MoveCaretToBufferEdge(key == Key.PageDown, shift))
+                {
+                    return;
+                }
+
                 if (!control)
                 {
                     if (MoveCaretVertically(key == Key.PageDown, shift, byPage: true))
@@ -8581,9 +8606,26 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
                         AfterControlEdit();
                     }
                 }
+                else if (isMacOS && meta && IsTextControl(_focused)
+                    && _editText is { Length: > 0 } && _caretIndex > 0)
+                {
+                    // ⌘Backspace deletes to the start of the line on macOS.
+                    var lineStart = _editText.LastIndexOf(
+                        '\n',
+                        Math.Min(_caretIndex - 1, _editText.Length - 1)) + 1;
+
+                    if (lineStart < _caretIndex)
+                    {
+                        _editText = _editText.Remove(lineStart, _caretIndex - lineStart);
+                        _caretIndex = lineStart;
+                        ResetCaretBlink();
+                        CascadeEdit(_focused);
+                        Invoke(_focused, "input", _editText ?? string.Empty);
+                    }
+                }
                 else if (_editText is { Length: > 0 } && _caretIndex > 0)
                 {
-                    var start = control && IsTextControl(_focused)
+                    var start = wordStep && IsTextControl(_focused)
                         ? PreviousWord(_editText, _caretIndex)
                         : PreviousTextElement(_editText, _caretIndex);
                     _editText = _editText.Remove(start, _caretIndex - start);
@@ -8607,7 +8649,7 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
                 }
                 else if (_editText is { Length: > 0 } && _caretIndex < _editText.Length)
                 {
-                    var end = control && IsTextControl(_focused)
+                    var end = wordStep && IsTextControl(_focused)
                         ? NextWord(_editText, _caretIndex)
                         : NextTextElement(_editText, _caretIndex);
                     _editText = _editText.Remove(_caretIndex, end - _caretIndex);
@@ -8622,16 +8664,26 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
             case Key.Right:
                 _caretDesiredX = null;
 
+                // ⌘Left/⌘Right moves to the line edge on macOS. Textareas go
+                // through the line-edge helper; single-line controls fall
+                // through to the buffer edge in the target computation below.
+                if (isMacOS && meta && MoveCaretToLineEdge(key == Key.Right, shift))
+                {
+                    break;
+                }
+
                 if (IsTextControl(_focused) && _editText is { } editText)
                 {
                     var current = Math.Clamp(_caretIndex, 0, editText.Length);
-                    var target = key == Key.Left
-                        ? control
-                            ? PreviousWord(editText, current)
-                            : PreviousTextElement(editText, current)
-                        : control
-                            ? NextWord(editText, current)
-                            : NextTextElement(editText, current);
+                    var target = isMacOS && meta
+                        ? key == Key.Right ? editText.Length : 0
+                        : key == Key.Left
+                            ? wordStep
+                                ? PreviousWord(editText, current)
+                                : PreviousTextElement(editText, current)
+                            : wordStep
+                                ? NextWord(editText, current)
+                                : NextTextElement(editText, current);
 
                     if (shift)
                     {
@@ -8830,9 +8882,9 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
 
         _webViewHost.SendKey(
             _webViewFocused,
-            CefKeyEventType.KeyUp,
+            WebViewHost.KeyEventKeyUp,
             WebViewHost.ToVirtualKey(key),
-            GetCefKeyModifiers(control, shift, alt));
+            GetWebViewKeyModifiers(control, shift, alt));
     }
 
     /// <summary>
@@ -8981,11 +9033,22 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
             _webViewHost.SendChar(
                 _webViewFocused,
                 character,
-                GetCefKeyModifiers(InputState.Control, InputState.Shift, InputState.Alt));
+                GetWebViewKeyModifiers(InputState.Control, InputState.Shift, InputState.Alt));
             return;
         }
 
         if (_focused is null || char.IsControl(character))
+        {
+            return;
+        }
+
+        // A platform shortcut chord types nothing: ⌘C on macOS (or Ctrl+C
+        // elsewhere) must not insert its letter into the focused control on
+        // platforms whose character stream reports shortcut keys.
+        if (PlatformShortcuts.ShortcutHeld(
+                InputState.Control,
+                InputState.Meta,
+                OperatingSystem.IsMacOS()))
         {
             return;
         }

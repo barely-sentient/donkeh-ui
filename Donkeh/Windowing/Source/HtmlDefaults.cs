@@ -45,8 +45,10 @@ public static class HtmlDefaults
     /// A few deliberate deviations keep the engine usable: <c>br</c> is a block
     /// with a line height instead of an inline line-break object, list markers
     /// are not painted yet, and native widget chrome is approximated with
-    /// borders and a light surface. Everything else is ordinary CSS that author
-    /// sheets can override.
+    /// borders and a light surface. Buttons deliberately stay flat in every
+    /// state (resting, hovered, pressed): no gradient and no inset shadow, so
+    /// hovering never washes a button out to white. Everything else is
+    /// ordinary CSS that author sheets can override.
     /// </para>
     /// <para>
     /// The text is an ordinary CSS string parsed by the tokenizer each time the
@@ -245,6 +247,9 @@ public static class HtmlDefaults
 
         select option, select optgroup { display: none; }
 
+        /* Buttons render as a flat surface in every state: no gradient and
+           no inset shadow. The old native-chrome approximation washed out
+           to white on hover and left a permanent highlight line. */
         input[type="button"], input[type="submit"], input[type="reset"], button {
             box-sizing: border-box;
             width: auto;
@@ -253,8 +258,8 @@ public static class HtmlDefaults
             border: 1px solid #767676;
             border-radius: 2px;
             background-color: #f0f0f0;
-            background-image: linear-gradient(#f5f5f5, #e9e9e9);
-            box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.6);
+            background-image: none;
+            box-shadow: none;
             color: #000000;
             text-align: center;
             white-space: pre;
@@ -330,8 +335,9 @@ public static class HtmlDefaults
         input[type="submit"]:enabled:hover,
         input[type="reset"]:enabled:hover {
             border-color: #5f5f5f;
-            background-color: #ededed;
-            background-image: linear-gradient(#f0f0f0, #e4e4e4);
+            background-color: #e5e5e5;
+            background-image: none;
+            box-shadow: none;
         }
 
         button:enabled:active,
@@ -339,9 +345,9 @@ public static class HtmlDefaults
         input[type="submit"]:enabled:active,
         input[type="reset"]:enabled:active {
             border-color: #5f5f5f;
-            background-color: #e5e5e5;
+            background-color: #d9d9d9;
             background-image: none;
-            box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.1);
+            box-shadow: none;
         }
 
         /* Chrome paints a dark ink ring around buttons and a blue ring around

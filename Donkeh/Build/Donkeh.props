@@ -72,7 +72,17 @@
         ProjectReference to Donkeh.Windowing alone leaves the desktop output
         unbootable. Reference CefSharp from the app as well; application code
         still only sees the engine-neutral WebView controller.
+
+        CefSharp ships natives for Windows only. On a macOS/Linux runtime the
+        targets would otherwise copy every Windows CEF binary into the output
+        (their fallback branch for unrecognized runtime identifiers), so tell
+        them not to copy anything there: the managed wrapper still flows for
+        type loading, but no libcef ever reaches a platform that cannot run
+        it. WebViewHost.IsSupported mirrors this gate at runtime.
     -->
+    <PropertyGroup>
+        <CefSharpBuildAction Condition="'$(RuntimeIdentifier)' != '' and !$(RuntimeIdentifier.StartsWith('win'))">NoAction</CefSharpBuildAction>
+    </PropertyGroup>
     <ItemGroup Condition="'$(DonkehDesktop)' == 'true' and ('$(TargetFramework)' == '' or '$(TargetFramework)' == 'net10.0')">
         <PackageReference Include="CefSharp.OffScreen.NETCore" Version="134.3.90" />
     </ItemGroup>

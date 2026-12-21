@@ -71,7 +71,7 @@ public sealed class HtmlFormControlDefaultsTests
     }
 
     [Fact]
-    public void ButtonUsesChromesButtonSurfaceAndBorder()
+    public void ButtonUsesAFlatSurfaceWithoutGradientOrShadow()
     {
         var button = RenderedHtml.TextElement("button");
         var style = button.Style!;
@@ -86,8 +86,8 @@ public sealed class HtmlFormControlDefaultsTests
         Assert.Equal(BorderStyle.Solid, style.BorderStyleTop);
         Assert.Equal(0xFF767676u, style.BorderColorTop);
         Assert.Equal(0xFFF0F0F0u, style.BackgroundColor);
-        Assert.NotNull(style.BackgroundImages);
-        Assert.NotNull(style.BoxShadows);
+        Assert.True(style.BackgroundImages is null or { Length: 0 });
+        Assert.True(style.BoxShadows is null or { Length: 0 });
         Assert.Equal(TextAlign.Center, style.TextAlign);
         Assert.Equal(WhiteSpace.Pre, style.WhiteSpace);
         Assert.Equal(Cursor.Default, style.Cursor);
@@ -95,7 +95,7 @@ public sealed class HtmlFormControlDefaultsTests
     }
 
     [Fact]
-    public void ButtonsUseDistinctHoverAndPressedSurfaces()
+    public void ButtonsStayFlatAndNeverWashOutOnHoverOrPress()
     {
         var page = RenderedHtml.Page(H("button", new Props { Id = "button" }, Text("Button")));
         var button = page.Find("#button");
@@ -106,10 +106,38 @@ public sealed class HtmlFormControlDefaultsTests
         page.MouseDown("#button");
         var pressed = button.Style!;
 
-        Assert.NotEqual(resting.BackgroundColor, hovered.BackgroundColor);
-        Assert.NotEqual(hovered.BackgroundColor, pressed.BackgroundColor);
+        // Flat surfaces darken slightly per state; none of them is the old
+        // gradient highlight that read as white, and none carries a shadow.
+        Assert.Equal(0xFFF0F0F0u, resting.BackgroundColor);
+        Assert.Equal(0xFFE5E5E5u, hovered.BackgroundColor);
+        Assert.Equal(0xFFD9D9D9u, pressed.BackgroundColor);
+        Assert.NotEqual(CssColor.White, hovered.BackgroundColor);
+        Assert.NotEqual(CssColor.White, pressed.BackgroundColor);
         Assert.Equal(BorderStyle.Solid, pressed.BorderStyleTop);
-        Assert.NotNull(pressed.BoxShadows);
+
+        foreach (var style in new[] { resting, hovered, pressed })
+        {
+            Assert.True(style.BackgroundImages is null or { Length: 0 });
+            Assert.True(style.BoxShadows is null or { Length: 0 });
+        }
+    }
+
+    [Fact]
+    public void AuthorButtonGradientAndShadowStillOverrideTheFlatDefault()
+    {
+        var page = RenderedHtml.Page(
+            H("button", new Props { Id = "button" }, Text("Button")));
+        page.AddStylesheet(
+            "#button { background-image: linear-gradient(#ffffff, #cccccc);"
+            + " box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.6); }");
+
+        var style = page.Find("#button").Style!;
+
+        Assert.NotNull(style.BackgroundImages);
+        Assert.NotEmpty(style.BackgroundImages!);
+        Assert.NotNull(style.BoxShadows);
+        Assert.NotEmpty(style.BoxShadows!);
+        Assert.True(style.BoxShadows![0].Inset);
     }
 
     [Fact]

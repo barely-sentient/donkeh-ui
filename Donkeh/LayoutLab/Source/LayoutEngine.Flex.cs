@@ -662,53 +662,13 @@ public sealed partial class LayoutEngine
     /// </remarks>
     private List<LayoutBox> CollectFlowChildren(LayoutBox box)
     {
-        if (_flowItemDepth == _flowItemLists.Count)
-        {
-            _flowItemLists.Add(new List<LayoutBox>());
-        }
-
-        var items = _flowItemLists[_flowItemDepth++];
-        items.Clear();
-        Collect(box, items);
-        return items;
+        var items = RentFlowChildren();
 
         // display: contents generates no box, so its children are direct
         // participants in the parent's flex/grid formatting context. Flattening
         // here is what makes <Fragment>/Each(...) work inside a flex container.
-        static void Collect(LayoutBox parent, List<LayoutBox> items)
-        {
-            for (var i = 0; i < parent.Children.Count; i++)
-            {
-                var child = parent.Children[i];
-
-                if (child.IsOutOfFlow || child.Style.Display == Display.None)
-                {
-                    continue;
-                }
-
-                if (child.IsContents)
-                {
-                    Collect(child, items);
-                    continue;
-                }
-
-                items.Add(child);
-            }
-        }
-    }
-
-    /// <summary>Releases the current nesting level of <see cref="_flowItemLists"/>.</summary>
-    /// <remarks>
-    /// Must be paired with <see cref="CollectFlowChildren"/> in a <c>finally</c>
-    /// block. The list itself is retained and reused; only the depth counter is
-    /// decremented.
-    /// </remarks>
-    private void ReleaseFlowChildren()
-    {
-        if (_flowItemDepth > 0)
-        {
-            _flowItemDepth--;
-        }
+        CollectEffectiveChildren(box, items, includeOutOfFlow: false);
+        return items;
     }
 
     /// <summary>
@@ -840,7 +800,9 @@ public sealed partial class LayoutEngine
     /// </para>
     /// <para>
     /// Children with a definite flex basis or width occupy that width for line
-    /// breaking. Out-of-flow and <c>display:contents</c> children are skipped.
+    /// breaking. Out-of-flow children are skipped; <c>display:contents</c>
+    /// children are seen through, so their descendants contribute as direct
+    /// children instead of measuring as zero height.
     /// </para>
     /// </remarks>
     private float MeasureMaxContentHeight(LayoutBox box, float cbWidth)
@@ -849,7 +811,11 @@ public sealed partial class LayoutEngine
         var context = CreateContext(style);
         var padding = style.Padding.Resolve(in context, cbWidth);
         var border = ResolveBorders(style, in context, cbWidth);
-        var extra = padding.Vertical + border.Vertical;
+
+        // A contents box has no height, padding, border or min/max constraints
+        // of its own: every sizing shortcut below must fall through to the
+        // flattened content measurement.
+        var extra = box.IsContents ? 0 : padding.Vertical + border.Vertical;
         var resolved = style.Height.ResolveOr(in context, float.NaN, float.NaN);
 
         // A used size is never smaller than min-height or larger than
@@ -857,8 +823,10 @@ public sealed partial class LayoutEngine
         // min-height: 180px measured as only its text content, so the flex
         // column that contained it was too short and the carousel painted
         // over the next cell.
-        var minHeight = style.MinHeight.ResolveOr(in context, float.NaN, 0);
-        var maxHeight = style.MaxHeight.IsAuto
+        var minHeight = box.IsContents
+            ? 0
+            : style.MinHeight.ResolveOr(in context, float.NaN, 0);
+        var maxHeight = box.IsContents || style.MaxHeight.IsAuto
             ? float.PositiveInfinity
             : style.MaxHeight.ResolveOr(in context, float.NaN, float.PositiveInfinity);
 
@@ -872,7 +840,7 @@ public sealed partial class LayoutEngine
             }
         }
 
-        if (float.IsFinite(resolved))
+        if (!box.IsContents && float.IsFinite(resolved))
         {
             var definite = style.BoxSizing == BoxSizing.BorderBox
                 ? resolved
@@ -884,7 +852,7 @@ public sealed partial class LayoutEngine
         // An auto height with an aspect ratio is fully determined by the width.
         // Flex column items use this measurement as their main size, so ignoring
         // it makes a ratio box collapse to its text and overlap the next row.
-        if (style.AspectRatio is { } ratio && ratio > 0)
+        if (!box.IsContents && style.AspectRatio is { } ratio && ratio > 0)
         {
             var margin = style.Margin.Resolve(in context, cbWidth);
             var specified = style.Width.ResolveOr(in context, cbWidth, float.NaN);
@@ -902,7 +870,8 @@ public sealed partial class LayoutEngine
         // ratio. Flex column items use this measurement as their main size, so
         // an <img> without this branch measured as zero content height and
         // collapsed (for example a card image or a figure inside a flex column).
-        if (_options.IntrinsicSizeProvider?.Invoke(box.Node) is { } intrinsic
+        if (!box.IsContents
+            && _options.IntrinsicSizeProvider?.Invoke(box.Node) is { } intrinsic
             && intrinsic.Width > 0
             && intrinsic.Height > 0)
         {
@@ -983,6 +952,12 @@ public sealed partial class LayoutEngine
             ? ResolveGap(row ? style.RowGap : style.ColumnGap, in context, cbWidth)
             : 0f;
 
+        // See through display:contents fragments in both branches below:
+        // their descendants are the effective children, so fragment-wrapped
+        // content contributes its real height instead of measuring as zero.
+        var effective = RentFlowChildren();
+        CollectEffectiveChildren(box, effective, includeOutOfFlow: false);
+
         if (wraps)
         {
             var available = MathF.Max(1, cbWidth - padding.Horizontal - border.Horizontal);
@@ -991,14 +966,9 @@ public sealed partial class LayoutEngine
             var wrappedHeight = 0f;
             var hasLine = false;
 
-            for (var i = 0; i < box.Children.Count; i++)
+            for (var i = 0; i < effective.Count; i++)
             {
-                var child = box.Children[i];
-
-                if (child.IsOutOfFlow || child.IsContents)
-                {
-                    continue;
-                }
+                var child = effective[i];
 
                 var childContext = CreateContext(child.Style);
                 var margin = child.Style.Margin.Resolve(in childContext, cbWidth);
@@ -1064,14 +1034,9 @@ public sealed partial class LayoutEngine
             var lineHeight = textIsSingleLine ? textHeight : 0f;
             var hasInlineLine = textIsSingleLine;
 
-            for (var i = 0; i < box.Children.Count; i++)
+            for (var i = 0; i < effective.Count; i++)
             {
-                var child = box.Children[i];
-
-                if (child.IsOutOfFlow || child.IsContents)
-                {
-                    continue;
-                }
+                var child = effective[i];
 
                 var childContext = CreateContext(child.Style);
                 var margin = child.Style.Margin.Resolve(in childContext, cbWidth);
@@ -1126,6 +1091,7 @@ public sealed partial class LayoutEngine
             }
         }
 
+        ReleaseFlowChildren();
         return MathF.Max(minHeight, MathF.Min(content + extra, maxHeight));
     }
 

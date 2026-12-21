@@ -22,6 +22,14 @@ public static class InputState
     /// <summary>Gets whether Alt was held.</summary>
     public static bool Alt { get; internal set; }
 
+    /// <summary>Gets whether the platform (Super/Command) key was held.</summary>
+    /// <remarks>
+    /// On macOS this is the Command key, which drives copy/paste/select-all
+    /// shortcuts there; components that need the platform modifier on every
+    /// OS should treat Command on macOS like Ctrl elsewhere.
+    /// </remarks>
+    public static bool Meta { get; internal set; }
+
     /// <summary>Gets whether the left mouse button is down.</summary>
     public static bool Left { get; internal set; }
 
@@ -101,6 +109,7 @@ public static class InputState
             Control = false;
             Shift = false;
             Alt = false;
+            Meta = false;
             return;
         }
 
@@ -108,5 +117,6 @@ public static class InputState
         Control = keyboard.IsKeyPressed(Key.ControlLeft) || keyboard.IsKeyPressed(Key.ControlRight);
         Shift = keyboard.IsKeyPressed(Key.ShiftLeft) || keyboard.IsKeyPressed(Key.ShiftRight);
         Alt = keyboard.IsKeyPressed(Key.AltLeft) || keyboard.IsKeyPressed(Key.AltRight);
+        Meta = keyboard.IsKeyPressed(Key.SuperLeft) || keyboard.IsKeyPressed(Key.SuperRight);
     }
 }

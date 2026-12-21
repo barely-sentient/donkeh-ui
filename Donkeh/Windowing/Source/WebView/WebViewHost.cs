@@ -39,11 +39,20 @@ internal sealed class WebViewHost : IDisposable
     private static bool _cefInitialized;
     private static bool _cefInitFailed;
 
-    public static bool IsSupported =>
-        !OperatingSystem.IsAndroid()
-        && !OperatingSystem.IsBrowser()
-        && !OperatingSystem.IsIOS()
-        && !OperatingSystem.IsMacCatalyst();
+    /// <summary>
+    /// Gets whether the CEF-backed <c>webview</c> element can run on this OS.
+    /// </summary>
+    /// <remarks>
+    /// CefSharp's .NETCore packages ship native binaries for Windows only
+    /// (win-x86, win-x64 and win-arm64); there is no macOS or Linux build of
+    /// the CefSharp native wrapper to load. Claiming support elsewhere made
+    /// macOS apps try to initialize CEF with no usable native library in
+    /// their output, which fails or hangs instead of rendering. Unsupported
+    /// platforms therefore never touch CefSharp at all: <see cref="Ensure"/>
+    /// returns <see langword="null"/> and the element renders as an empty
+    /// box, so the rest of the app keeps working on macOS and Linux.
+    /// </remarks>
+    public static bool IsSupported => OperatingSystem.IsWindows();
 
     private readonly object _sync = new();
     private readonly Dictionary<ElementNode, WebViewGroup> _groups = [];
@@ -360,14 +369,50 @@ internal sealed class WebViewHost : IDisposable
 
     // ------------------------------------------------------------------ input
 
-    public bool SendMouseMove(ElementNode element, int x, int y, CefEventFlags modifiers, bool leave)
+    // The Send* methods below deliberately take plain ints and Silk mouse
+    // buttons instead of CefSharp types. DonkehWindow calls them from its
+    // always-loaded input paths, and on macOS/Linux the CefSharp.Core
+    // assembly is not part of the app output at all (CefSharp ships Windows
+    // natives only): a single CefSharp type token in those methods makes
+    // the JIT fail the whole method before the webview branch can even be
+    // skipped. Constants and casts keep every CefSharp reference inside
+    // this class, whose methods only run where CefSharp can load.
+
+    /// <summary>CEF shift-modifier bit, as in CefSharp's event flags.</summary>
+    internal const int ModifiersShift = 1 << 1;
+
+    /// <summary>CEF control-modifier bit, as in CefSharp's event flags.</summary>
+    internal const int ModifiersControl = 1 << 2;
+
+    /// <summary>CEF alt-modifier bit, as in CefSharp's event flags.</summary>
+    internal const int ModifiersAlt = 1 << 3;
+
+    /// <summary>CEF left-mouse-button bit, as in CefSharp's event flags.</summary>
+    internal const int ModifiersLeftButton = 1 << 4;
+
+    /// <summary>CEF middle-mouse-button bit, as in CefSharp's event flags.</summary>
+    internal const int ModifiersMiddleButton = 1 << 5;
+
+    /// <summary>CEF right-mouse-button bit, as in CefSharp's event flags.</summary>
+    internal const int ModifiersRightButton = 1 << 6;
+
+    /// <summary>CEF raw key-down event kind.</summary>
+    internal const int KeyEventRawKeyDown = 0;
+
+    /// <summary>CEF key-up event kind.</summary>
+    internal const int KeyEventKeyUp = 2;
+
+    /// <summary>CEF character event kind.</summary>
+    internal const int KeyEventChar = 3;
+
+    public bool SendMouseMove(ElementNode element, int x, int y, int modifiers, bool leave)
     {
         var host = GetHost(element);
         if (host is null) return false;
 
         try
         {
-            host.SendMouseMoveEvent(new CefMouseEvent(x, y, modifiers), leave);
+            host.SendMouseMoveEvent(new CefMouseEvent(x, y, (CefEventFlags)modifiers), leave);
             return true;
         }
         catch { return false; }
@@ -377,17 +422,28 @@ internal sealed class WebViewHost : IDisposable
         ElementNode element,
         int x,
         int y,
-        CefEventFlags modifiers,
-        MouseButtonType button,
+        int modifiers,
+        MouseButton button,
         bool up,
         int clickCount)
     {
         var host = GetHost(element);
         if (host is null) return false;
 
+        var cefButton = button switch
+        {
+            MouseButton.Middle => MouseButtonType.Middle,
+            MouseButton.Right => MouseButtonType.Right,
+            _ => MouseButtonType.Left
+        };
+
         try
         {
-            host.SendMouseClickEvent(new CefMouseEvent(x, y, modifiers), button, up, clickCount);
+            host.SendMouseClickEvent(
+                new CefMouseEvent(x, y, (CefEventFlags)modifiers),
+                cefButton,
+                up,
+                clickCount);
             return true;
         }
         catch { return false; }
@@ -397,7 +453,7 @@ internal sealed class WebViewHost : IDisposable
         ElementNode element,
         int x,
         int y,
-        CefEventFlags modifiers,
+        int modifiers,
         float vertical,
         float horizontal)
     {
@@ -407,7 +463,7 @@ internal sealed class WebViewHost : IDisposable
         try
         {
             host.SendMouseWheelEvent(
-                new CefMouseEvent(x, y, modifiers),
+                new CefMouseEvent(x, y, (CefEventFlags)modifiers),
                 (int)(horizontal * WheelUnits),
                 (int)(vertical * WheelUnits));
             return true;
@@ -417,7 +473,7 @@ internal sealed class WebViewHost : IDisposable
 
     private const float WheelUnits = 120f;
 
-    public bool SendKey(ElementNode element, KeyEventType type, int virtualKey, CefEventFlags modifiers)
+    public bool SendKey(ElementNode element, int type, int virtualKey, int modifiers)
     {
         var host = GetHost(element);
         if (host is null || virtualKey == 0) return false;
@@ -426,8 +482,8 @@ internal sealed class WebViewHost : IDisposable
         {
             host.SendKeyEvent(new KeyEvent
             {
-                Type = type,
-                Modifiers = modifiers,
+                Type = (KeyEventType)type,
+                Modifiers = (CefEventFlags)modifiers,
                 WindowsKeyCode = virtualKey,
                 NativeKeyCode = virtualKey,
                 IsSystemKey = false,
@@ -438,7 +494,7 @@ internal sealed class WebViewHost : IDisposable
         catch { return false; }
     }
 
-    public bool SendChar(ElementNode element, char character, CefEventFlags modifiers)
+    public bool SendChar(ElementNode element, char character, int modifiers)
     {
         var host = GetHost(element);
         if (host is null || char.IsControl(character)) return false;
@@ -447,8 +503,8 @@ internal sealed class WebViewHost : IDisposable
         {
             host.SendKeyEvent(new KeyEvent
             {
-                Type = KeyEventType.Char,
-                Modifiers = modifiers,
+                Type = (KeyEventType)KeyEventChar,
+                Modifiers = (CefEventFlags)modifiers,
                 WindowsKeyCode = character,
                 NativeKeyCode = character,
                 IsSystemKey = false,
@@ -515,51 +571,77 @@ internal sealed class WebViewHost : IDisposable
 
     private static bool EnsureCef()
     {
+        // Defense in depth: callers already gate on IsSupported, but never
+        // let a future call path reach Cef.Initialize on an OS with no
+        // CefSharp native binaries. The CefSharp calls live in
+        // InitializeCef so this method stays JIT-safe where CefSharp.Core
+        // is absent from the output (macOS/Linux).
+        if (!IsSupported) return false;
+
         lock (CefInitLock)
         {
             if (_cefInitialized) return true;
             if (_cefInitFailed) return false;
 
-            try
-            {
-                if (Cef.IsInitialized != true)
-                {
-                    // Give the application its one chance to configure schemes,
-                    // pages and URL mappings before CEF locks them down.
-                    WebViewOptions.RaiseConfiguring();
-                    var configured = WebViewOptions.Current;
-
-                    var settings = new CefSharp.OffScreen.CefSettings
-                    {
-                        LogSeverity = LogSeverity.Disable
-                    };
-
-                    foreach (var scheme in configured.GetRegisteredSchemes())
-                    {
-                        settings.RegisterScheme(new CefCustomScheme(
-                            scheme,
-                            SchemeOptions.Standard | SchemeOptions.Secure | SchemeOptions.CorsEnabled)
-                        {
-                            SchemeHandlerFactory = new WebViewSchemeHandlerFactory(configured)
-                        });
-                    }
-
-                    if (!Cef.Initialize(settings))
-                    {
-                        _cefInitFailed = true;
-                        return false;
-                    }
-                }
-
-                _cefInitialized = true;
-                return true;
-            }
-            catch
+            if (!InitializeCef())
             {
                 _cefInitFailed = true;
                 return false;
             }
+
+            _cefInitialized = true;
+            return true;
         }
+    }
+
+    /// <summary>Runs the one-time CefSharp initialization. Windows only in practice.</summary>
+    /// <returns><see langword="true"/> when CEF is usable afterwards.</returns>
+    private static bool InitializeCef()
+    {
+        try
+        {
+            if (Cef.IsInitialized != true)
+            {
+                // Give the application its one chance to configure schemes,
+                // pages and URL mappings before CEF locks them down.
+                WebViewOptions.RaiseConfiguring();
+                var configured = WebViewOptions.Current;
+
+                var settings = new CefSharp.OffScreen.CefSettings
+                {
+                    LogSeverity = LogSeverity.Disable
+                };
+
+                foreach (var scheme in configured.GetRegisteredSchemes())
+                {
+                    settings.RegisterScheme(new CefCustomScheme(
+                        scheme,
+                        SchemeOptions.Standard | SchemeOptions.Secure | SchemeOptions.CorsEnabled)
+                    {
+                        SchemeHandlerFactory = new WebViewSchemeHandlerFactory(configured)
+                    });
+                }
+
+                if (!Cef.Initialize(settings))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Shuts CEF down. Kept separate so <see cref="Dispose"/> carries no CefSharp tokens.</summary>
+    private static void ShutdownCef()
+    {
+        try { Cef.Shutdown(); }
+        catch { }
+        finally { _cefInitialized = false; }
     }
 
     private void RemoveLocked(ElementNode element)
@@ -587,12 +669,12 @@ internal sealed class WebViewHost : IDisposable
 
         foreach (var group in groups) group.Dispose();
 
-        // Cef.Shutdown must run on the same thread as Cef.Initialize.
+        // Cef.Shutdown must run on the same thread as Cef.Initialize. It is
+        // isolated in ShutdownCef so disposing a host on a platform without
+        // CefSharp.Core (macOS/Linux) cannot fail JIT compilation of Dispose.
         if (_cefInitialized)
         {
-            try { Cef.Shutdown(); }
-            catch { }
-            finally { _cefInitialized = false; }
+            ShutdownCef();
         }
     }
 

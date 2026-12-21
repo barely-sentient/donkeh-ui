@@ -553,6 +553,14 @@ public sealed partial class LayoutEngine
         {
             var child = row.Children[i];
 
+            // A fragment inside a row is transparent: cells wrapped in one are
+            // still this row's cells.
+            if (child.IsContents)
+            {
+                CollectTableCells(child, cells);
+                continue;
+            }
+
             if (child.Style.Display == Display.TableCell
                 || child.Node.TagName is "td" or "th")
             {

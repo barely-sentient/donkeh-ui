@@ -1963,7 +1963,17 @@ public sealed partial class LayoutEngine
         }
 
         var context = CreateContext(box.Style);
+
+        // Percentage offsets resolve against the containing block. A fragment
+        // ancestor generates no box, so the basis is the nearest real parent;
+        // the fragment's own union bounds are not published until the
+        // container's layout completes and would still be zero here.
         var parent = box.Parent;
+
+        while (parent is { IsContents: true })
+        {
+            parent = parent.Parent;
+        }
 
         var widthBasis = (parent?.ContentBox.Width ?? _options.ViewportWidth);
         var heightBasis = (parent?.ContentBox.Height ?? _options.ViewportHeight);
@@ -2249,6 +2259,14 @@ public sealed partial class LayoutEngine
 
         var style = box.Style;
         var context = CreateContext(style);
+
+        // A contents box has no width, padding or border of its own; its
+        // max-content width is exactly its flattened children's contribution.
+        if (box.IsContents)
+        {
+            return MeasureContentMaxWidth(box, in context);
+        }
+
         var padding = style.Padding.Resolve(in context, 0);
         var border = ResolveBorders(style, in context, 0);
         // A percentage width has no meaningful max-content value: resolve it
@@ -2295,9 +2313,11 @@ public sealed partial class LayoutEngine
     /// <remarks>
     /// The measurement treats inline-level containers, flex rows and grid
     /// containers as one line, so their text and child widths are summed. Block
-    /// containers use the widest child instead. Out-of-flow and
-    /// <c>display:contents</c> children are skipped; child margins are included
-    /// in the contribution.
+    /// containers use the widest child instead. Out-of-flow children are
+    /// skipped; <c>display:contents</c> children are seen through, so their
+    /// descendants contribute as direct children (including inline-run
+    /// grouping across the fragment boundary). Child margins are included in
+    /// the contribution.
     /// </remarks>
     private float MeasureContentMaxWidth(LayoutBox box, in LengthContext context)
     {
@@ -2333,14 +2353,15 @@ public sealed partial class LayoutEngine
         // then wraps text and makes the alert too tall.
         var inlineRun = textWidth;
 
-        for (var i = 0; i < box.Children.Count; i++)
-        {
-            var child = box.Children[i];
+        // See through display:contents fragments: their descendants are the
+        // effective children, so a fragment-wrapped subtree measures at its
+        // real size instead of contributing zero and collapsing its parent.
+        var effective = RentFlowChildren();
+        CollectEffectiveChildren(box, effective, includeOutOfFlow: false);
 
-            if (child.IsOutOfFlow || child.IsContents)
-            {
-                continue;
-            }
+        for (var i = 0; i < effective.Count; i++)
+        {
+            var child = effective[i];
 
             var childContext = CreateContext(child.Style);
             var margin = child.Style.Margin.Resolve(in childContext, 0);
@@ -2369,6 +2390,7 @@ public sealed partial class LayoutEngine
             }
         }
 
+        ReleaseFlowChildren();
         max = MathF.Max(max, inlineRun);
 
         // An inline-level container puts its text and inline children on one
@@ -2411,6 +2433,14 @@ public sealed partial class LayoutEngine
 
         var style = box.Style;
         var context = CreateContext(style);
+
+        // Mirrors MeasureMaxContentWidth: a contents box is transparent, so
+        // its min-content width is its flattened children's contribution.
+        if (box.IsContents)
+        {
+            return MeasureContentMinWidth(box, in context);
+        }
+
         var padding = style.Padding.Resolve(in context, 0);
         var border = ResolveBorders(style, in context, 0);
         var width = style.Width.Unit == LengthUnit.Percent
@@ -2472,14 +2502,12 @@ public sealed partial class LayoutEngine
         var max = textWidth;
         var flowChildren = 0;
 
-        for (var i = 0; i < box.Children.Count; i++)
-        {
-            var child = box.Children[i];
+        var effective = RentFlowChildren();
+        CollectEffectiveChildren(box, effective, includeOutOfFlow: false);
 
-            if (child.IsOutOfFlow || child.IsContents)
-            {
-                continue;
-            }
+        for (var i = 0; i < effective.Count; i++)
+        {
+            var child = effective[i];
 
             var childContext = CreateContext(child.Style);
             var margin = child.Style.Margin.Resolve(in childContext, 0);
@@ -2489,6 +2517,8 @@ public sealed partial class LayoutEngine
             flowChildren++;
             max = MathF.Max(max, childWidth);
         }
+
+        ReleaseFlowChildren();
 
         if (inlineFlow && nowrapRow)
         {
@@ -2811,7 +2841,7 @@ public sealed partial class LayoutEngine
         }
         else
         {
-            box.FloatContext = box.Parent?.FloatContext ?? new FloatContext();
+            box.FloatContext = InheritedFloatContext(box.Parent) ?? new FloatContext();
         }
 
         // Out-of-flow children need a hypothetical position even when the
@@ -2821,38 +2851,158 @@ public sealed partial class LayoutEngine
         // static position they would otherwise lack.
         InitializeOutOfFlowStaticPositions(box, content);
 
+        float used;
+
         if (box.IsContents)
         {
-            return LayoutBlockChildren(box, content, definiteContentHeight);
+            used = LayoutBlockChildren(box, content, definiteContentHeight);
         }
-
-        if (box.Style.Display is Display.Table or Display.InlineTable)
+        else if (box.Style.Display is Display.Table or Display.InlineTable)
         {
-            return LayoutTable(box, content, definiteContentHeight);
+            used = LayoutTable(box, content, definiteContentHeight);
         }
 
         // A flex or grid container can own text directly (an element whose
         // only children are text nodes, such as the host's .accordion-button).
         // There is no anonymous flex item to place, so lay the run out with the
         // block/inline path instead of silently dropping it.
-        if (box.Children.Count == 0
+        else if (box.Children.Count == 0
             && (box.Style.IsFlexContainer || box.Style.IsGridContainer)
             && !string.IsNullOrEmpty(GetBoxText(box)))
         {
-            return LayoutBlockChildren(box, content, definiteContentHeight);
+            used = LayoutBlockChildren(box, content, definiteContentHeight);
         }
-
-        if (box.Style.IsFlexContainer)
+        else if (box.Style.IsFlexContainer)
         {
-            return LayoutFlex(box, content, definiteContentHeight);
+            used = LayoutFlex(box, content, definiteContentHeight);
         }
-
-        if (box.Style.IsGridContainer)
+        else if (box.Style.IsGridContainer)
         {
-            return LayoutGrid(box, content, definiteContentHeight);
+            used = LayoutGrid(box, content, definiteContentHeight);
+        }
+        else
+        {
+            used = LayoutBlockChildren(box, content, definiteContentHeight);
         }
 
-        return LayoutBlockChildren(box, content, definiteContentHeight);
+        // A contents box never receives geometry from its own layout pass (its
+        // children were laid out as direct participants of this box), so publish
+        // the union of its descendants' boxes. Hosts read node height/width for
+        // fragments to position popups and measure content; leaving it at zero
+        // made every fragment inside a flex/grid container measure as empty.
+        ApplyContentsBounds(box);
+        return used;
+    }
+
+    /// <summary>
+    /// Finds the float context a box inherits from its ancestors.
+    /// </summary>
+    /// <param name="parent">Starting ancestor (usually the box's parent).</param>
+    /// <returns>
+    /// The nearest non-contents ancestor's float context, or <see langword="null"/>
+    /// when no ancestor has one yet.
+    /// </returns>
+    /// <remarks>
+    /// Contents boxes are transparent to float interaction: floats inside a
+    /// fragment register in the surrounding formatting context, and blocks
+    /// inside the fragment avoid them. A contents box's own layout may never
+    /// run (its children are flattened into the parent's flow), so its
+    /// <see cref="LayoutBox.FloatContext"/> cannot be relied on as the link.
+    /// </remarks>
+    private static FloatContext? InheritedFloatContext(LayoutBox? parent)
+    {
+        for (var box = parent; box is not null; box = box.Parent)
+        {
+            if (!box.IsContents)
+            {
+                return box.FloatContext;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Publishes union bounds for every <c>display:contents</c> descendant that
+    /// is reached through contents boxes from <paramref name="box"/>.
+    /// </summary>
+    /// <remarks>
+    /// Only contents chains are walked: a non-contents child already published
+    /// bounds for its own contents descendants during its layout pass, so
+    /// descending into it would repeat work at every level.
+    /// </remarks>
+    private void ApplyContentsBounds(LayoutBox box)
+    {
+        for (var i = 0; i < box.Children.Count; i++)
+        {
+            var child = box.Children[i];
+
+            if (!child.IsContents)
+            {
+                continue;
+            }
+
+            ApplyContentsBounds(child);
+            UnionContentsBox(child);
+        }
+    }
+
+    /// <summary>Sets a contents box's border box to the union of its in-flow descendants.</summary>
+    /// <param name="contents">The contents box to publish bounds for.</param>
+    private void UnionContentsBox(LayoutBox contents)
+    {
+        contents.Margin = Thickness.Zero;
+        contents.Border = Thickness.Zero;
+        contents.Padding = Thickness.Zero;
+
+        var minX = float.PositiveInfinity;
+        var minY = float.PositiveInfinity;
+        var maxRight = float.NegativeInfinity;
+        var maxBottom = float.NegativeInfinity;
+
+        CollectUnion(contents, ref minX, ref minY, ref maxRight, ref maxBottom);
+
+        if (float.IsFinite(minX))
+        {
+            contents.ApplyBorderBox(minX, minY, maxRight - minX, maxBottom - minY);
+        }
+        else
+        {
+            var origin = contents.Parent?.ContentBox ?? default;
+            contents.ApplyBorderBox(origin.X, origin.Y, 0, 0);
+        }
+
+        UpdateScrollMetrics(contents);
+
+        static void CollectUnion(
+            LayoutBox parent,
+            ref float minX,
+            ref float minY,
+            ref float maxRight,
+            ref float maxBottom)
+        {
+            for (var i = 0; i < parent.Children.Count; i++)
+            {
+                var child = parent.Children[i];
+
+                if (child.IsOutOfFlow)
+                {
+                    continue;
+                }
+
+                var rect = child.BorderBox;
+
+                if (rect.Width > 0 || rect.Height > 0)
+                {
+                    minX = MathF.Min(minX, rect.X);
+                    minY = MathF.Min(minY, rect.Y);
+                    maxRight = MathF.Max(maxRight, rect.Right);
+                    maxBottom = MathF.Max(maxBottom, rect.Bottom);
+                }
+
+                CollectUnion(child, ref minX, ref minY, ref maxRight, ref maxBottom);
+            }
+        }
     }
 
     /// <summary>
@@ -2874,10 +3024,112 @@ public sealed partial class LayoutEngine
         {
             var child = box.Children[i];
 
+            // A contents box generates no box, so an absolutely positioned
+            // grandchild inside a fragment is still this container's
+            // out-of-flow child for static-position purposes.
+            if (child.IsContents)
+            {
+                InitializeOutOfFlowStaticPositions(child, content);
+                continue;
+            }
+
             if (child.IsOutOfFlow)
             {
                 child.StaticPosition = new Point(content.X, content.Y);
             }
+        }
+    }
+
+    /// <summary>Rents the pooled effective-child list for the current nesting depth.</summary>
+    /// <returns>
+    /// A cleared list owned by the caller until <see cref="ReleaseFlowChildren"/>
+    /// is called. Nested rents (a block child inside a flex item, for example)
+    /// receive deeper lists, so an outer list is never overwritten mid-iteration.
+    /// </returns>
+    private List<LayoutBox> RentFlowChildren()
+    {
+        if (_flowItemDepth == _flowItemLists.Count)
+        {
+            _flowItemLists.Add(new List<LayoutBox>());
+        }
+
+        var items = _flowItemLists[_flowItemDepth++];
+        items.Clear();
+        return items;
+    }
+
+    /// <summary>Releases the current nesting level of <see cref="_flowItemLists"/>.</summary>
+    private void ReleaseFlowChildren()
+    {
+        if (_flowItemDepth > 0)
+        {
+            _flowItemDepth--;
+        }
+    }
+
+    /// <summary>
+    /// Collects the effective children of <paramref name="parent"/>: the boxes
+    /// that participate in its formatting context once every
+    /// <c>display:contents</c> descendant is seen through.
+    /// </summary>
+    /// <param name="parent">Box whose children are collected.</param>
+    /// <param name="destination">List that receives the effective children.</param>
+    /// <param name="includeOutOfFlow">
+    /// <see langword="true"/> for block layout, which places out-of-flow
+    /// children itself; <see langword="false"/> for flex/grid item collection
+    /// and intrinsic measurement, which skip them.
+    /// </param>
+    /// <remarks>
+    /// Contents boxes contribute their children (recursively) instead of
+    /// themselves, including children that escape through nested fragments.
+    /// A contents box's own text is materialised as a synthetic inline text
+    /// box so it keeps its document position; without it the text would be
+    /// dropped by every context that flattens contents, and measurement
+    /// would disagree with layout.
+    /// </remarks>
+    private void CollectEffectiveChildren(
+        LayoutBox parent,
+        List<LayoutBox> destination,
+        bool includeOutOfFlow)
+    {
+        for (var i = 0; i < parent.Children.Count; i++)
+        {
+            var child = parent.Children[i];
+
+            if (child.IsContents)
+            {
+                if (GetBoxText(child) is { Length: > 0 } text
+                    && ShouldLayoutText(child.Style, text))
+                {
+                    var textStyle = new ComputedStyle();
+                    textStyle.CopyInheritedFromShared(child.Style);
+                    textStyle.Display = Display.Inline;
+
+                    destination.Add(new LayoutBox(
+                        GetOrCreateTextNode(child.Node),
+                        textStyle,
+                        child.Depth + 1,
+                        0)
+                    {
+                        Parent = child
+                    });
+                }
+
+                CollectEffectiveChildren(child, destination, includeOutOfFlow);
+                continue;
+            }
+
+            if (child.Style.Display == Display.None)
+            {
+                continue;
+            }
+
+            if (!includeOutOfFlow && child.IsOutOfFlow)
+            {
+                continue;
+            }
+
+            destination.Add(child);
         }
     }
 

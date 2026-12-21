@@ -40,7 +40,16 @@ public sealed partial class LayoutEngine
     /// </remarks>
     private float LayoutBlockChildren(LayoutBox box, Rect content, float definiteContentHeight)
     {
-        var children = box.Children;
+        // Fragments generate no box, so their children participate directly in
+        // this flow: inline runs continue across a fragment boundary, block
+        // margins collapse with siblings outside it, and percentage heights
+        // resolve against this box instead of an intervening zero-height one.
+        // The effective list is pooled; nested block layout rents a deeper one.
+        var children = RentFlowChildren();
+        CollectEffectiveChildren(box, children, includeOutOfFlow: true);
+
+        try
+        {
         var text = GetBoxText(box);
         var hasText = !string.IsNullOrEmpty(text) && ShouldLayoutText(box.Style, text);
         var textConsumed = !hasText;
@@ -165,6 +174,11 @@ public sealed partial class LayoutEngine
         }
 
         return MathF.Max(0, flowY - content.Y);
+        }
+        finally
+        {
+            ReleaseFlowChildren();
+        }
     }
 
     /// <summary>
