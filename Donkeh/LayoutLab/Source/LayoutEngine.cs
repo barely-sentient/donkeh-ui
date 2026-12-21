@@ -1883,6 +1883,12 @@ public sealed partial class LayoutEngine
         }
 
         box.ApplyBorderBox(borderX, borderY, box.BorderBox.Width, startHeight);
+
+        // The final height can come from min-height, stretching or a definite
+        // style height. Center the single-line control text only after that
+        // height is known so `height: auto` and explicit heights agree with the
+        // caret and selection geometry painted from TextOrigin.
+        PositionSingleLineControlText(box);
         box.Baseline = BaselineOf(box);
         ResolveRadius(box);
         UpdateScrollMetrics(box);
@@ -1914,6 +1920,37 @@ public sealed partial class LayoutEngine
 
         var context = CreateContext(style);
         box.Radius = style.BorderRadius.Resolve(in context, box.BorderBox.Width, box.BorderBox.Height);
+    }
+
+    /// <summary>
+    /// Vertically centers the single line box of an <c>input</c> or <c>select</c>
+    /// inside its final content box.
+    /// </summary>
+    /// <param name="box">Box whose final border box has just been applied.</param>
+    /// <remarks>
+    /// Textareas stay top-aligned like browsers; only the single-line controls
+    /// centre their line box. Doing this after the final ApplyBorderBox means
+    /// auto height, min-height, flex stretch and grid stretch all produce the
+    /// same glyph, caret and selection origin.
+    /// </remarks>
+    private static void PositionSingleLineControlText(LayoutBox box)
+    {
+        if (box.Text is not { Lines.Length: 1 } text)
+        {
+            return;
+        }
+
+        var tag = box.Node.TagName;
+
+        if (!string.Equals(tag, "input", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(tag, "select", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        var spare = box.ContentBox.Height - text.Size.Height;
+        var y = box.ContentBox.Y + (spare > 0 ? spare * 0.5f : 0);
+        box.TextOrigin = new Point(box.TextOrigin.X, y);
     }
 
     /// <summary>Computes the baseline offset used for alignment of this box.</summary>

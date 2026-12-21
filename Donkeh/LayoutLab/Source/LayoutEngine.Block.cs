@@ -1,3 +1,5 @@
+using Donkeh.Data.Dom;
+
 namespace Donkeh.LayoutLab;
 
 public sealed partial class LayoutEngine
@@ -52,6 +54,18 @@ public sealed partial class LayoutEngine
         {
         var text = GetBoxText(box);
         var hasText = !string.IsNullOrEmpty(text) && ShouldLayoutText(box.Style, text);
+
+        // An empty text control still owns a single empty line box. Without it
+        // an `input` or `textarea` with `height: auto` collapsed to just its
+        // padding and border as soon as its value was cleared.
+        if (!hasText && IsTextEntryControl(box.Node))
+        {
+            var emptyLayout = CreateEmptyControlTextLayout(box);
+            box.Text = emptyLayout;
+            box.TextOrigin = new Point(content.X, content.Y);
+            return MathF.Max(0, emptyLayout.Size.Height);
+        }
+
         var textConsumed = !hasText;
         var floatContext = box.FloatContext ?? new FloatContext();
 
@@ -456,6 +470,72 @@ public sealed partial class LayoutEngine
         return first + second;
     }
 
+    /// <summary>
+    /// Reports whether a node is an editable text entry control that always owns
+    /// a line box, even while its value is empty.
+    /// </summary>
+    /// <param name="node">Node to inspect.</param>
+    /// <returns>
+    /// <see langword="true"/> for <c>textarea</c>, <c>select</c>, and text-like
+    /// <c>input</c> elements.
+    /// </returns>
+    private static bool IsTextEntryControl(IgniteSupportedDomNode node)
+    {
+        var tag = node.TagName;
+
+        if (tag is null)
+        {
+            return false;
+        }
+
+        if (string.Equals(tag, "textarea", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(tag, "select", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (!string.Equals(tag, "input", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (!node.TryGetAttribute("type", out var type) || string.IsNullOrEmpty(type))
+        {
+            return true;
+        }
+
+        return type.ToLowerInvariant() is "text" or "search" or "email" or "url" or "tel"
+            or "password" or "number";
+    }
+
+    /// <summary>
+    /// Builds a one-line empty text layout for a control whose value is empty.
+    /// </summary>
+    /// <param name="box">Control box being laid out.</param>
+    /// <returns>A layout with no characters but a normal resolved line box.</returns>
+    private TextLayout CreateEmptyControlTextLayout(LayoutBox box)
+    {
+        var style = CreateTextStyle(box.Style, GetTextColor(box.Node, string.Empty));
+        var lineHeight = style.LineHeight > 0 ? style.LineHeight : style.FontSize * 1.2f;
+
+        return new TextLayout
+        {
+            Text = string.Empty,
+            Style = style,
+            Lines =
+            [
+                new TextLine
+                {
+                    Text = string.Empty,
+                    Width = 0,
+                    Height = lineHeight,
+                    Baseline = lineHeight * 0.8f
+                }
+            ],
+            Size = new Size(0, lineHeight)
+        };
+    }
+
     /// <summary>Returns whether a node's text should produce a line box.</summary>
     /// <param name="style">Style of the node that owns the text.</param>
     /// <param name="text">Text to test.</param>
@@ -597,8 +677,9 @@ public sealed partial class LayoutEngine
         {
             var available = MathF.Max(0, right - lineX);
             var textStyle = container.Style;
+            var useBands = !IsTextEntryControl(container.Node);
 
-            var layout = floats is { Count: > 0 }
+            var layout = useBands && floats is { Count: > 0 }
                 ? GetTextLayoutInBands(container.Node, textStyle, text, content, lineY, floats)
                 : GetTextLayout(container.Node, textStyle, text, available, out _);
 
@@ -622,32 +703,13 @@ public sealed partial class LayoutEngine
                 {
                     textStyle = textStyle.Clone();
                     textStyle.TextAlign = TextAlign.Start;
-                    layout = floats is { Count: > 0 }
+                    layout = useBands && floats is { Count: > 0 }
                         ? GetTextLayoutInBands(container.Node, textStyle, text, content, lineY, floats)
                         : GetTextLayout(container.Node, textStyle, text, available, out _);
                 }
 
                 container.Text = layout;
-                float textY = lineY;
-
-                // Single-line form controls use a fixed content height with a
-                // shorter line box. Browsers centre that line vertically; the
-                // generic inline layout would otherwise paint it against the
-                // top edge of the input.
-                string? tagName = container.Node.TagName;
-
-                if (string.Equals(tagName, "input", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(tagName, "select", StringComparison.OrdinalIgnoreCase))
-                {
-                    float spare = content.Height - layout.Size.Height;
-
-                    if (spare > 0)
-                    {
-                        textY += spare * 0.5f;
-                    }
-                }
-
-                container.TextOrigin = new Point(lineX, textY);
+                container.TextOrigin = new Point(lineX, lineY);
 
                 // Advance by the shaped width, but never less than the
                 // measured advance. Some glyph runs paint slightly past the

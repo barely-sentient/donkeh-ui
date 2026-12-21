@@ -217,6 +217,33 @@ public sealed class TextLine
     /// <summary>Gets or initialises the measured line width, in CSS pixels.</summary>
     public float Width { get; init; }
 
+    /// <summary>
+    /// Gets or initialises the start of the source range this line was produced
+    /// from, as an offset into the text passed to <see cref="TextLayoutEngine.Layout"/>.
+    /// </summary>
+    /// <remarks>
+    /// Newline and wrap separators are not part of a line's range. Lines carrying
+    /// collapsed whitespace also store a <see cref="SourceMap"/> so callers can
+    /// map every displayed boundary back into the source text.
+    /// </remarks>
+    public int SourceStart { get; init; }
+
+    /// <summary>
+    /// Gets or initialises the number of source code units covered by this line.
+    /// </summary>
+    public int SourceLength { get; init; }
+
+    /// <summary>
+    /// Gets or initialises the source boundary for every displayed character
+    /// boundary in this line, or <see langword="null"/> when the mapping is
+    /// contiguous and starts at <see cref="SourceStart"/>.
+    /// </summary>
+    /// <remarks>
+    /// The array has <c>Text.Length + 1</c> entries. It is only allocated when
+    /// whitespace collapsing makes displayed offsets differ from source offsets.
+    /// </remarks>
+    public int[]? SourceMap { get; init; }
+
     /// <summary>Gets or initialises the line box height, in CSS pixels; this is the resolved line height.</summary>
     public float Height { get; init; }
 
@@ -365,23 +392,9 @@ public static class TextLayoutEngine
         var lines = new List<TextLine>(Math.Max(1, text.Length / 32));
         var truncated = false;
 
-        var hardBreaks = whiteSpace is WhiteSpace.Pre or WhiteSpace.PreWrap or WhiteSpace.PreLine
-            or WhiteSpace.BreakSpaces;
-
         var wrap = whiteSpace is not (WhiteSpace.NoWrap or WhiteSpace.Pre);
         var maxLines = lineClamp > 0 ? lineClamp : int.MaxValue;
-
-        var paragraphs = hardBreaks
-            ? text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n')
-            : [CollapseWhitespace(text)];
-
-        if (whiteSpace == WhiteSpace.PreLine)
-        {
-            for (var i = 0; i < paragraphs.Length; i++)
-            {
-                paragraphs[i] = CollapseWhitespace(paragraphs[i]);
-            }
-        }
+        var paragraphs = SplitParagraphs(text, whiteSpace);
 
         foreach (var paragraph in paragraphs)
         {
@@ -686,9 +699,132 @@ public static class TextLayoutEngine
         });
     }
 
+    /// <summary>
+    /// One paragraph produced from the source text, with a boundary map back to
+    /// source offsets when whitespace collapsing changed its length or content.
+    /// </summary>
+    /// <param name="Text">Paragraph text after whitespace processing.</param>
+    /// <param name="SourceStart">Offset of the paragraph start in the source text.</param>
+    /// <param name="Boundaries">
+    /// Source offset for every boundary in <paramref name="Text"/> when it no
+    /// longer maps one-to-one, or <see langword="null"/> for an identity map.
+    /// </param>
+    private readonly record struct MappedParagraph(
+        string Text,
+        int SourceStart,
+        int[]? Boundaries)
+    {
+        /// <summary>Maps a character boundary in <see cref="Text"/> to the source text.</summary>
+        /// <param name="index">Boundary index in <see cref="Text"/>.</param>
+        /// <returns>The corresponding offset in the source text.</returns>
+        public int SourceAt(int index)
+        {
+            index = Math.Clamp(index, 0, Text.Length);
+            return Boundaries is null ? SourceStart + index : Boundaries[index];
+        }
+    }
+
+    /// <summary>
+    /// Splits hard line breaks into mapped paragraphs, or collapses the whole
+    /// text into one paragraph for soft-wrapping modes.
+    /// </summary>
+    /// <param name="text">Source text passed to the layout engine.</param>
+    /// <param name="whiteSpace">Whitespace mode controlling newlines and collapsing.</param>
+    /// <returns>Mapped paragraphs in source order.</returns>
+    private static List<MappedParagraph> SplitParagraphs(string text, WhiteSpace whiteSpace)
+    {
+        var hardBreaks = whiteSpace is WhiteSpace.Pre or WhiteSpace.PreWrap or WhiteSpace.PreLine
+            or WhiteSpace.BreakSpaces;
+        var paragraphs = new List<MappedParagraph>(
+            hardBreaks ? Math.Max(1, text.Length / 32) : 1);
+
+        if (!hardBreaks)
+        {
+            paragraphs.Add(CollapseWhitespaceMapped(text, 0));
+            return paragraphs;
+        }
+
+        var paragraphStart = 0;
+
+        for (var i = 0; i <= text.Length; i++)
+        {
+            if (i < text.Length && text[i] is not ('\r' or '\n'))
+            {
+                continue;
+            }
+
+            var paragraph = text[paragraphStart..i];
+            paragraphs.Add(whiteSpace == WhiteSpace.PreLine
+                ? CollapseWhitespaceMapped(paragraph, paragraphStart)
+                : new MappedParagraph(paragraph, paragraphStart, null));
+
+            if (i >= text.Length)
+            {
+                break;
+            }
+
+            if (text[i] == '\r' && i + 1 < text.Length && text[i + 1] == '\n')
+            {
+                i++;
+            }
+
+            paragraphStart = i + 1;
+        }
+
+        return paragraphs;
+    }
+
+    /// <summary>
+    /// Collapses whitespace like <see cref="CollapseWhitespace"/> while recording
+    /// where every displayed boundary came from.
+    /// </summary>
+    /// <param name="text">Source paragraph.</param>
+    /// <param name="sourceStart">Offset of the paragraph in the full source text.</param>
+    /// <returns>The collapsed paragraph and its absolute source boundary map.</returns>
+    private static MappedParagraph CollapseWhitespaceMapped(string text, int sourceStart)
+    {
+        var builder = new StringBuilder(text.Length);
+        var boundaries = new List<int>(text.Length + 1) { sourceStart };
+        var pendingWhitespace = false;
+
+        for (var i = 0; i < text.Length; i++)
+        {
+            var c = text[i];
+
+            if (c is ' ' or '\t' or '\n' or '\r' or '\f')
+            {
+                if (builder.Length > 0)
+                {
+                    pendingWhitespace = true;
+                }
+
+                continue;
+            }
+
+            if (pendingWhitespace)
+            {
+                builder.Append(' ');
+                boundaries.Add(sourceStart + i);
+                pendingWhitespace = false;
+            }
+
+            builder.Append(c);
+            boundaries.Add(sourceStart + i + 1);
+        }
+
+        var collapsed = builder.ToString();
+
+        // Single spaces and no trimming keep every boundary one-to-one, which is
+        // the common case for prose. Avoid retaining a per-character map then.
+        return new MappedParagraph(
+            collapsed,
+            sourceStart,
+            collapsed.Length == text.Length ? null : boundaries.ToArray());
+    }
+
     /// <summary>Greedily wraps one paragraph into lines no wider than <paramref name="maxWidth"/>.</summary>
     /// <param name="lines">The destination line list.</param>
-    /// <param name="paragraph">The paragraph text with whitespace already collapsed or preserved.</param>
+    /// <param name="paragraph">The mapped paragraph with whitespace already processed.</param>
     /// <param name="style">The text style.</param>
     /// <param name="measurer">The measurer used for candidate widths.</param>
     /// <param name="maxWidth">The available width in CSS pixels.</param>
@@ -708,7 +844,7 @@ public static class TextLayoutEngine
     /// </remarks>
     private static void WrapParagraph(
         List<TextLine> lines,
-        string paragraph,
+        MappedParagraph paragraph,
         in TextStyle style,
         ITextMeasurer measurer,
         float maxWidth,
@@ -719,12 +855,13 @@ public static class TextLayoutEngine
         ref bool truncated,
         float firstLineIndent = 0)
     {
+        var text = paragraph.Text;
         var start = 0;
         var lastBreak = -1;
         var lastWidth = 0f;
         var lineIndent = MathF.Max(0, firstLineIndent);
 
-        for (var i = 0; i <= paragraph.Length; i++)
+        for (var i = 0; i <= text.Length; i++)
         {
             if (lines.Count >= maxLines)
             {
@@ -734,13 +871,13 @@ public static class TextLayoutEngine
 
             // Every character has already been emitted (for example by the
             // single-glyph fallback); don't append a trailing empty line.
-            if (paragraph.Length > 0 && start >= paragraph.Length)
+            if (text.Length > 0 && start >= text.Length)
             {
                 return;
             }
 
-            var atEnd = i == paragraph.Length;
-            var c = atEnd ? '\0' : paragraph[i];
+            var atEnd = i == text.Length;
+            var c = atEnd ? '\0' : text[i];
 
             var breakable = atEnd || c == ' ' || c == '\t' || c == '-' || c == '/' || c == '\u00AD'
                 || (overflowWrap is OverflowWrap.Anywhere or OverflowWrap.BreakWord);
@@ -750,7 +887,7 @@ public static class TextLayoutEngine
                 continue;
             }
 
-            var candidateEnd = atEnd ? paragraph.Length : i + 1;
+            var candidateEnd = atEnd ? text.Length : i + 1;
             var measureEnd = candidateEnd;
 
             // A trailing space is a break opportunity, not content. Excluding it
@@ -758,14 +895,14 @@ public static class TextLayoutEngine
             // "aa " is wider than the line but "aa" fits.
             if (!atEnd && c is ' ' or '\t')
             {
-                while (measureEnd > start && paragraph[measureEnd - 1] is ' ' or '\t')
+                while (measureEnd > start && text[measureEnd - 1] is ' ' or '\t')
                 {
                     measureEnd--;
                 }
             }
 
             var width = measurer.Measure(
-                paragraph.AsSpan(start, Math.Max(0, measureEnd - start)),
+                text.AsSpan(start, Math.Max(0, measureEnd - start)),
                 in style).Width;
 
             if (width <= MathF.Max(0, maxWidth - lineIndent))
@@ -777,7 +914,9 @@ public static class TextLayoutEngine
                 {
                     EmitLine(
                         lines,
-                        paragraph[start..candidateEnd].TrimEnd(),
+                        text[start..candidateEnd].TrimEnd(),
+                        paragraph,
+                        start,
                         style,
                         measurer,
                         maxWidth,
@@ -799,7 +938,9 @@ public static class TextLayoutEngine
             {
                 EmitLine(
                     lines,
-                    paragraph[start..lastBreak].TrimEnd(),
+                    text[start..lastBreak].TrimEnd(),
+                    paragraph,
+                    start,
                     style,
                     measurer,
                     maxWidth,
@@ -813,7 +954,7 @@ public static class TextLayoutEngine
                 lineIndent = 0;
                 start = lastBreak;
 
-                while (start < paragraph.Length && paragraph[start] is ' ' or '\t')
+                while (start < text.Length && text[start] is ' ' or '\t')
                 {
                     start++;
                 }
@@ -831,7 +972,9 @@ public static class TextLayoutEngine
             {
                 EmitLine(
                     lines,
-                    paragraph[start..i],
+                    text[start..i],
+                    paragraph,
+                    start,
                     style,
                     measurer,
                     maxWidth,
@@ -852,11 +995,11 @@ public static class TextLayoutEngine
             // A single glyph wider than the container: emit it anyway, then move on.
             if (i == start)
             {
-                var end = Math.Min(paragraph.Length, start + 1);
+                var end = Math.Min(text.Length, start + 1);
 
-                while (end < paragraph.Length)
+                while (end < text.Length)
                 {
-                    var test = paragraph[start..end];
+                    var test = text[start..end];
 
                     if (measurer.Measure(test, in style).Width > MathF.Max(0, maxWidth - lineIndent))
                     {
@@ -868,7 +1011,9 @@ public static class TextLayoutEngine
 
                 EmitLine(
                     lines,
-                    paragraph[start..end],
+                    text[start..end],
+                    paragraph,
+                    start,
                     style,
                     measurer,
                     maxWidth,
@@ -886,11 +1031,13 @@ public static class TextLayoutEngine
             }
         }
 
-        if (start < paragraph.Length && lines.Count < maxLines)
+        if (start < text.Length && lines.Count < maxLines)
         {
             EmitLine(
                 lines,
-                paragraph[start..].TrimEnd(),
+                text[start..].TrimEnd(),
+                paragraph,
+                start,
                 style,
                 measurer,
                 maxWidth,
@@ -904,7 +1051,7 @@ public static class TextLayoutEngine
 
     /// <summary>Appends one unwrapped line, respecting the line clamp.</summary>
     /// <param name="lines">The destination line list.</param>
-    /// <param name="text">The line text.</param>
+    /// <param name="paragraph">Mapped paragraph containing the line.</param>
     /// <param name="style">The text style.</param>
     /// <param name="measurer">The measurer used for widths.</param>
     /// <param name="maxWidth">The width used for clipping and ellipsis; may be non-finite.</param>
@@ -915,7 +1062,7 @@ public static class TextLayoutEngine
     /// <param name="indent">Indent applied before alignment, in CSS pixels.</param>
     private static void AddLine(
         List<TextLine> lines,
-        string text,
+        MappedParagraph paragraph,
         in TextStyle style,
         ITextMeasurer measurer,
         float maxWidth,
@@ -933,7 +1080,9 @@ public static class TextLayoutEngine
 
         EmitLine(
             lines,
-            text,
+            paragraph.Text,
+            paragraph,
+            0,
             style,
             measurer,
             maxWidth,
@@ -946,7 +1095,9 @@ public static class TextLayoutEngine
 
     /// <summary>Creates and appends a <see cref="TextLine"/> with no horizontal placement.</summary>
     /// <param name="lines">The destination line list.</param>
-    /// <param name="text">The line text.</param>
+    /// <param name="text">The line text, already trimmed for its end.</param>
+    /// <param name="paragraph">Mapped paragraph the line came from.</param>
+    /// <param name="sourceIndex">Index in <paramref name="paragraph"/> where the line text starts.</param>
     /// <param name="style">The text style.</param>
     /// <param name="measurer">The measurer used for widths.</param>
     /// <param name="maxWidth">The clipping width; ellipsis is skipped when it is not finite.</param>
@@ -962,11 +1113,15 @@ public static class TextLayoutEngine
     /// <remarks>
     /// <see cref="TextLine.X"/> and <see cref="TextLine.Y"/> stay at zero here;
     /// the caller assigns them once the full line count is known. Ellipsis
-    /// trimming removes trailing whitespace before appending U+2026.
+    /// trimming removes trailing whitespace before appending U+2026. Every line
+    /// records the source span it covers so caret placement and selection can
+    /// map buffer offsets without re-wrapping the text.
     /// </remarks>
     private static void EmitLine(
         List<TextLine> lines,
         string text,
+        MappedParagraph paragraph,
+        int sourceIndex,
         in TextStyle style,
         ITextMeasurer measurer,
         float maxWidth,
@@ -989,6 +1144,7 @@ public static class TextLayoutEngine
         var width = float.IsNaN(measuredWidth)
             ? measurer.Measure(text, in style).Width
             : measuredWidth;
+        var sourceLength = Math.Min(text.Length, Math.Max(0, paragraph.Text.Length - sourceIndex));
 
         if (overflow == TextOverflow.Ellipsis && float.IsFinite(available) && width > available)
         {
@@ -997,9 +1153,29 @@ public static class TextLayoutEngine
             var target = MathF.Max(0, available - ellipsisWidth);
             var end = FitPrefix(measurer, text, in style, target);
 
+            sourceLength = Math.Min(sourceLength, end);
             text = text[..end].TrimEnd() + ellipsis;
             width = measurer.Measure(text, in style).Width;
             truncated = true;
+        }
+
+        var sourceStart = paragraph.SourceAt(sourceIndex);
+        int[]? sourceMap = null;
+
+        if (paragraph.Boundaries is not null)
+        {
+            var lastBoundary = Math.Min(sourceIndex + sourceLength, paragraph.Boundaries.Length - 1);
+            var firstBoundary = Math.Min(sourceIndex, lastBoundary);
+            var count = Math.Max(0, lastBoundary - firstBoundary);
+            sourceMap = new int[count + 1];
+
+            for (var i = 0; i <= count; i++)
+            {
+                sourceMap[i] = paragraph.Boundaries[firstBoundary + i];
+            }
+
+            sourceStart = sourceMap[0];
+            sourceLength = sourceMap[^1] - sourceStart;
         }
 
         lines.Add(new TextLine
@@ -1009,7 +1185,10 @@ public static class TextLayoutEngine
             Indent = indent,
             Height = lineHeight,
             Baseline = lineHeight * 0.8f,
-            IsTruncated = truncated
+            IsTruncated = truncated,
+            SourceStart = sourceStart,
+            SourceLength = sourceLength,
+            SourceMap = sourceMap
         });
     }
 

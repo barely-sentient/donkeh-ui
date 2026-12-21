@@ -109,15 +109,6 @@ public sealed partial class DonkehWindow
     /// </summary>
     private ElementNode? _lastClickElement;
 
-    /// <summary>Edit-buffer string that produced the cached control line starts.</summary>
-    private string? _controlLineStartsText;
-
-    /// <summary>Lay-out line array that produced the cached control line starts.</summary>
-    private TextLine[]? _controlLineStartsLines;
-
-    /// <summary>Cached buffer offset for each control visual line.</summary>
-    private int[]? _controlLineStarts;
-
     /// <summary>
     /// Consecutive click count for the current element and position, in the
     /// range 1 to 3. A fourth rapid click stays at three.
@@ -295,6 +286,388 @@ public sealed partial class DonkehWindow
         && _focused is not null
         && ReferenceEquals(selection.AnchorElement, _focused)
         && selection.AnchorOffset != selection.FocusOffset;
+
+    // ------------------------------------------------------ control text map
+
+    /// <summary>Applies the same <c>text-transform</c> rules as the layout engine.</summary>
+    /// <param name="text">Raw edit buffer.</param>
+    /// <param name="transform">Computed text transform.</param>
+    /// <returns>The text the layout engine shaped for painting.</returns>
+    private static string TransformControlText(string text, TextTransform transform)
+    {
+        if (transform == TextTransform.None || text.Length == 0)
+        {
+            return text;
+        }
+
+        if (transform == TextTransform.Uppercase)
+        {
+            return text.ToUpperInvariant();
+        }
+
+        if (transform == TextTransform.Lowercase)
+        {
+            return text.ToLowerInvariant();
+        }
+
+        var builder = new StringBuilder(text.Length);
+        var capitalize = true;
+
+        foreach (var c in text)
+        {
+            if (char.IsWhiteSpace(c))
+            {
+                capitalize = true;
+                builder.Append(c);
+                continue;
+            }
+
+            builder.Append(capitalize ? char.ToUpperInvariant(c) : c);
+            capitalize = false;
+        }
+
+        return builder.ToString();
+    }
+
+    /// <summary>Maps an edit-buffer offset into the transformed text shaped by layout.</summary>
+    /// <param name="rawIndex">Offset in <c>_editText</c>.</param>
+    /// <param name="raw">Raw edit buffer.</param>
+    /// <param name="layoutText">Transformed text stored on the box's text layout.</param>
+    /// <param name="placeholder">Whether the layout currently shows placeholder text.</param>
+    /// <returns>A clamped offset into <paramref name="layoutText"/>.</returns>
+    internal static int MapControlOffsetToLayout(
+        int rawIndex,
+        string raw,
+        string layoutText,
+        bool placeholder)
+    {
+        if (placeholder || raw.Length == 0 || layoutText.Length == 0)
+        {
+            return 0;
+        }
+
+        rawIndex = Math.Clamp(rawIndex, 0, raw.Length);
+
+        if (layoutText.Length == raw.Length)
+        {
+            return rawIndex;
+        }
+
+        // Casing transforms expand or contract only a handful of code points.
+        // Keep the mapping monotonic and clamped for those cases.
+        return Math.Clamp(
+            (int)MathF.Round(rawIndex * (layoutText.Length / (float)raw.Length)),
+            0,
+            layoutText.Length);
+    }
+
+    /// <summary>Maps an offset in the shaped layout text back into the edit buffer.</summary>
+    /// <param name="layoutIndex">Offset in the transformed layout text.</param>
+    /// <param name="rawLength">Length of the raw edit buffer.</param>
+    /// <param name="layoutLength">Length of the transformed layout text.</param>
+    /// <returns>A clamped edit-buffer offset.</returns>
+    internal static int MapLayoutOffsetToControl(
+        int layoutIndex,
+        int rawLength,
+        int layoutLength)
+    {
+        if (rawLength <= 0)
+        {
+            return 0;
+        }
+
+        layoutIndex = Math.Clamp(layoutIndex, 0, Math.Max(0, layoutLength));
+
+        if (rawLength == layoutLength)
+        {
+            return layoutIndex;
+        }
+
+        return Math.Clamp(
+            (int)MathF.Round(layoutIndex * (rawLength / (float)Math.Max(1, layoutLength))),
+            0,
+            rawLength);
+    }
+
+    /// <summary>
+    /// Finds the visual line containing a source offset in a control's laid-out
+    /// text. Offsets in the gap after a line's trimmed end belong to that line.
+    /// </summary>
+    /// <param name="lines">Visual lines in top-to-bottom order.</param>
+    /// <param name="layoutIndex">Offset into the transformed layout text.</param>
+    /// <returns>Zero-based line index, or -1 when there are no lines.</returns>
+    internal static int FindControlLine(TextLine[] lines, int layoutIndex)
+    {
+        if (lines.Length == 0)
+        {
+            return -1;
+        }
+
+        var low = 0;
+        var high = lines.Length;
+
+        while (low < high)
+        {
+            var middle = low + (high - low) / 2;
+
+            if (lines[middle].SourceStart <= layoutIndex)
+            {
+                low = middle + 1;
+            }
+            else
+            {
+                high = middle;
+            }
+        }
+
+        return Math.Clamp(low - 1, 0, lines.Length - 1);
+    }
+
+    /// <summary>Maps a source offset within a line to a displayed column.</summary>
+    /// <param name="line">Visual line containing the offset.</param>
+    /// <param name="layoutIndex">Offset in the transformed layout text.</param>
+    /// <param name="roundUp">
+    /// <see langword="true"/> for a selection end boundary, which rounds up
+    /// across collapsed whitespace; otherwise rounds down.
+    /// </param>
+    /// <returns>A column between zero and <c>line.Text.Length</c>.</returns>
+    internal static int MapSourceToColumn(TextLine line, int layoutIndex, bool roundUp = false)
+    {
+        if (line.SourceMap is not { Length: > 0 } map)
+        {
+            return Math.Clamp(layoutIndex - line.SourceStart, 0, line.Text.Length);
+        }
+
+        if (layoutIndex <= map[0])
+        {
+            return 0;
+        }
+
+        if (layoutIndex >= map[^1])
+        {
+            return line.Text.Length;
+        }
+
+        var low = 0;
+        var high = map.Length;
+
+        while (low < high)
+        {
+            var middle = low + (high - low) / 2;
+
+            if (map[middle] < layoutIndex)
+            {
+                low = middle + 1;
+            }
+            else
+            {
+                high = middle;
+            }
+        }
+
+        if (low < map.Length && map[low] == layoutIndex)
+        {
+            return Math.Clamp(low, 0, line.Text.Length);
+        }
+
+        return Math.Clamp(roundUp ? low : low - 1, 0, line.Text.Length);
+    }
+
+    /// <summary>Maps a displayed column within a line back to a layout source offset.</summary>
+    /// <param name="line">Visual line to map within.</param>
+    /// <param name="column">Displayed character boundary.</param>
+    /// <returns>Offset in the transformed layout text.</returns>
+    internal static int MapColumnToSource(TextLine line, int column)
+    {
+        column = Math.Clamp(column, 0, line.Text.Length);
+
+        if (line.SourceMap is { Length: > 0 } map)
+        {
+            return map[Math.Min(column, map.Length - 1)];
+        }
+
+        return line.SourceStart + column;
+    }
+
+    /// <summary>
+    /// Gets the text layout used for caret and selection geometry, preferring
+    /// the box's painted text layout so all three share one origin and wrapping.
+    /// </summary>
+    /// <param name="box">Focused text control box.</param>
+    /// <returns>A layout with at least one line.</returns>
+    private TextLayout GetControlLayout(LayoutBox box)
+    {
+        var raw = _editText ?? string.Empty;
+        var existing = box.Text;
+
+        if (existing is { Lines.Length: > 0 })
+        {
+            if (raw.Length == 0)
+            {
+                return existing;
+            }
+
+            var expected = TransformControlText(raw, box.Style.TextTransform);
+
+            if (string.Equals(existing.Text, expected, StringComparison.Ordinal))
+            {
+                return existing;
+            }
+        }
+
+        var source = raw.Length > 0
+            ? TransformControlText(raw, box.Style.TextTransform)
+            : existing?.Text ?? string.Empty;
+        var color = box.Style.Color == ComputedStyle.CurrentColor
+            ? 0xFF212529u
+            : box.Style.Color;
+        var style = existing?.Style ?? GetControlTextStyle(box, color);
+
+        if (source.Length == 0)
+        {
+            var lineHeight = style.LineHeight > 0 ? style.LineHeight : style.FontSize * 1.2f;
+            return new TextLayout
+            {
+                Text = string.Empty,
+                Style = style,
+                Lines =
+                [
+                    new TextLine
+                    {
+                        Text = string.Empty,
+                        Width = 0,
+                        Height = lineHeight,
+                        Baseline = lineHeight * 0.8f
+                    }
+                ],
+                Size = new Size(0, lineHeight)
+            };
+        }
+
+        return TextLayoutEngine.Layout(
+            source,
+            in style,
+            _measurer,
+            MathF.Max(0, box.ContentBox.Width),
+            box.Style.WhiteSpace,
+            box.Style.OverflowWrap,
+            box.Style.WebkitLineClamp,
+            box.Style.TextOverflow);
+    }
+
+    /// <summary>Gets a box's composed text origin in painted window coordinates.</summary>
+    /// <param name="box">Box whose text origin is projected.</param>
+    /// <returns>The top-left of the text layout after scrolling.</returns>
+    private static Point PaintedTextOrigin(LayoutBox box)
+    {
+        var (scrollX, scrollY) = AccumulatedScroll(box);
+        return new Point(box.TextOrigin.X - scrollX, box.TextOrigin.Y - scrollY);
+    }
+
+    /// <summary>
+    /// Maps an edit-buffer offset to its visual line, column and painted text
+    /// geometry inside a text control.
+    /// </summary>
+    /// <param name="box">Control box.</param>
+    /// <param name="bufferIndex">Offset in <c>_editText</c>.</param>
+    /// <param name="layout">Receives the layout used for the mapping.</param>
+    /// <param name="lineIndex">Receives the visual line index.</param>
+    /// <param name="column">Receives the displayed column within the line.</param>
+    /// <param name="origin">Receives the painted text origin.</param>
+    /// <returns><see langword="false"/> only when the layout has no lines.</returns>
+    private bool TryMapControlOffset(
+        LayoutBox box,
+        int bufferIndex,
+        out TextLayout layout,
+        out int lineIndex,
+        out int column,
+        out Point origin)
+    {
+        layout = GetControlLayout(box);
+        origin = PaintedTextOrigin(box);
+        lineIndex = -1;
+        column = 0;
+
+        if (layout.Lines.Length == 0)
+        {
+            return false;
+        }
+
+        var raw = _editText ?? string.Empty;
+        var placeholder = raw.Length == 0;
+        var layoutIndex = MapControlOffsetToLayout(
+            bufferIndex,
+            raw,
+            layout.Text ?? string.Empty,
+            placeholder);
+        lineIndex = FindControlLine(layout.Lines, layoutIndex);
+        var line = layout.Lines[lineIndex];
+        column = MapSourceToColumn(line, layoutIndex);
+        var maxColumn = line.Text.Length;
+
+        // When the caret is in a skip gap (trailing wrapped whitespace or an
+        // empty line), the final column is the line end.
+        var lineEnd = line.SourceStart + line.SourceLength;
+
+        if (layoutIndex > lineEnd)
+        {
+            column = maxColumn;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Maps a painted point inside a text control to a visual line and column.
+    /// </summary>
+    /// <param name="box">Control box.</param>
+    /// <param name="layout">Layout used for the mapping.</param>
+    /// <param name="x">Pointer X in window CSS pixels.</param>
+    /// <param name="y">Pointer Y in window CSS pixels.</param>
+    /// <returns>The nearest line index and displayed column.</returns>
+    private (int LineIndex, int Column) HitTestControlPoint(
+        LayoutBox box,
+        TextLayout layout,
+        float x,
+        float y)
+    {
+        var origin = PaintedTextOrigin(box);
+        var localX = x - origin.X;
+        var localY = y - origin.Y;
+        var lineIndex = NearestLine(layout.Lines, localY);
+        var line = layout.Lines[lineIndex];
+        var style = layout.Style;
+        var column = OffsetInLine(line.Text, localX - line.X, in style);
+        return (lineIndex, column);
+    }
+
+    /// <summary>Converts a line/column hit inside a control to an edit-buffer offset.</summary>
+    /// <param name="layout">Layout the line belongs to.</param>
+    /// <param name="lineIndex">Visual line index.</param>
+    /// <param name="column">Displayed column within the line.</param>
+    /// <returns>An edit-buffer offset.</returns>
+    private int ControlOffsetFromColumn(TextLayout layout, int lineIndex, int column)
+    {
+        var raw = _editText ?? string.Empty;
+
+        if (raw.Length == 0)
+        {
+            return 0;
+        }
+
+        if (layout.Lines.Length == 0)
+        {
+            return 0;
+        }
+
+        lineIndex = Math.Clamp(lineIndex, 0, layout.Lines.Length - 1);
+        var line = layout.Lines[lineIndex];
+        var layoutIndex = MapColumnToSource(line, column);
+        return MapLayoutOffsetToControl(
+            layoutIndex,
+            raw.Length,
+            layout.Text?.Length ?? raw.Length);
+    }
 
     // ------------------------------------------------------------- text runs
 
@@ -1410,13 +1783,29 @@ public sealed partial class DonkehWindow
             if (!ReferenceEquals(element, selection.AnchorElement)
                 || !IsTextControl(element)
                 || !TryGetControlSelectionRange(out var start, out var end)
-                || box.Text is not { Lines.Length: > 0 } text)
+                || box.Text is not { Lines.Length: > 0 })
             {
                 return;
             }
 
-            var controlStarts = LineStarts(_editText ?? string.Empty, text.Lines);
-            PaintSelectionRects(instructions, box, text.Lines, controlStarts, start, end, clip: true);
+            var controlLayout = GetControlLayout(box);
+            var raw = _editText ?? string.Empty;
+            var layoutText = controlLayout.Text ?? string.Empty;
+            var layoutStart = MapControlOffsetToLayout(start, raw, layoutText, placeholder: false);
+            var layoutEnd = MapControlOffsetToLayout(end, raw, layoutText, placeholder: false);
+
+            if (layoutEnd <= layoutStart)
+            {
+                return;
+            }
+
+            PaintControlSelectionRects(
+                instructions,
+                box,
+                controlLayout,
+                layoutStart,
+                layoutEnd,
+                clip: true);
             return;
         }
 
@@ -1580,6 +1969,104 @@ public sealed partial class DonkehWindow
     }
 
     /// <summary>
+    /// Adds one highlight rectangle per visual line for a control selection.
+    /// </summary>
+    /// <param name="instructions">Destination draw list.</param>
+    /// <param name="box">Control box being painted.</param>
+    /// <param name="text">Control text layout sharing the painted lines and origin.</param>
+    /// <param name="start">Inclusive start offset in the transformed layout text.</param>
+    /// <param name="end">Exclusive end offset in the transformed layout text.</param>
+    /// <param name="clip">
+    /// <see langword="true"/> to clip to the control's content box.
+    /// </param>
+    /// <remarks>
+    /// Offsets are intersected with each line's recorded source span and mapped
+    /// through its source map, so wrapped, empty and whitespace-collapsed lines
+    /// all highlight the exact glyphs that were painted.
+    /// </remarks>
+    private void PaintControlSelectionRects(
+        InstructionBuffer instructions,
+        LayoutBox box,
+        TextLayout text,
+        int start,
+        int end,
+        bool clip)
+    {
+        var lines = text.Lines;
+
+        if (start >= end || lines.Length == 0)
+        {
+            return;
+        }
+
+        var (scrollX, scrollY) = AccumulatedScroll(box);
+        var originX = box.TextOrigin.X - scrollX;
+        var originY = box.TextOrigin.Y - scrollY;
+        Rect? clipRect;
+
+        if (clip)
+        {
+            var (clipScrollX, clipScrollY) = AccumulatedScroll(box.Parent);
+            clipRect = box.ContentBox.Translate(-clipScrollX, -clipScrollY);
+        }
+        else
+        {
+            clipRect = SelectionClipRect(box);
+        }
+
+        var style = text.Style;
+        var firstLine = 0;
+        var lastLine = lines.Length;
+
+        if (clipRect is { } visible)
+        {
+            (firstLine, lastLine) = GetVisibleSelectionLines(lines, visible, originY);
+        }
+
+        for (var i = firstLine; i < lastLine; i++)
+        {
+            var line = lines[i];
+            var lineStart = line.SourceStart;
+            var lineEnd = lineStart + line.SourceLength;
+            var fromLayout = Math.Max(start, lineStart);
+            var toLayout = Math.Min(end, lineEnd);
+
+            if (toLayout <= fromLayout)
+            {
+                continue;
+            }
+
+            var fromColumn = MapSourceToColumn(line, fromLayout);
+            var toColumn = MapSourceToColumn(line, toLayout, roundUp: true);
+
+            if (toColumn <= fromColumn)
+            {
+                continue;
+            }
+
+            var x1 = originX + line.X + MeasurePrefix(line.Text, fromColumn, in style);
+            var x2 = originX + line.X + MeasurePrefix(line.Text, toColumn, in style);
+            var rect = new Rect(
+                x1,
+                originY + line.Y,
+                MathF.Max(1, x2 - x1),
+                MathF.Max(1, line.Height));
+
+            if (clipRect is { } limit)
+            {
+                rect = rect.Intersect(limit);
+            }
+
+            if (rect.IsEmpty)
+            {
+                continue;
+            }
+
+            instructions.AddDrawRect(rect, SelectionHighlightColor(box.Style));
+        }
+    }
+
+    /// <summary>
     /// Returns the range of visual lines that can contribute to a painted clip.
     /// </summary>
     /// <param name="lines">Visual lines, with <c>Y</c> relative to the text origin.</param>
@@ -1680,60 +2167,6 @@ public sealed partial class DonkehWindow
         return clip;
     }
 
-    /// <summary>
-    /// Computes the offset of each laid-out line within a control's edit buffer.
-    /// </summary>
-    /// <param name="text">Edit buffer the lines were laid out from.</param>
-    /// <param name="lines">Visual lines produced by the layout engine.</param>
-    /// <returns>
-    /// An array parallel to <paramref name="lines"/> holding buffer offsets.
-    /// </returns>
-    /// <remarks>
-    /// Lines are matched forward with an ordinal search starting at the end of the
-    /// previous line, which keeps repeated text unambiguous. Empty lines take the
-    /// current search position. If a line cannot be found, for example because
-    /// layout trimmed or transformed it, the current position is used so offsets
-    /// stay monotonic instead of failing.
-    /// </remarks>
-    private int[] LineStarts(string text, TextLine[] lines)
-    {
-        if (ReferenceEquals(_controlLineStartsText, text)
-            && ReferenceEquals(_controlLineStartsLines, lines)
-            && _controlLineStarts is not null)
-        {
-            return _controlLineStarts;
-        }
-
-        var starts = new int[lines.Length];
-        var search = 0;
-
-        for (var i = 0; i < lines.Length; i++)
-        {
-            var lineText = lines[i].Text;
-
-            if (lineText.Length == 0)
-            {
-                starts[i] = Math.Min(search, text.Length);
-                continue;
-            }
-
-            var index = text.IndexOf(lineText, Math.Min(search, text.Length), StringComparison.Ordinal);
-
-            if (index < 0)
-            {
-                index = Math.Min(search, text.Length);
-            }
-
-            starts[i] = index;
-            search = Math.Min(text.Length, index + lineText.Length);
-        }
-
-        _controlLineStartsText = text;
-        _controlLineStartsLines = lines;
-        _controlLineStarts = starts;
-        return starts;
-    }
-
     // ------------------------------------------------------------ interactions
 
     /// <summary>
@@ -1796,22 +2229,32 @@ public sealed partial class DonkehWindow
             var layout = LayoutFor(_focused);
 
             if (layout is null
-                || !layout.TryGetBox(_focused, out var box)
-                || box.Text is not { Lines.Length: > 0 } text)
+                || !layout.TryGetBox(_focused, out var box))
             {
                 return;
             }
 
+            var text = GetControlLayout(box);
             var textValue = _editText ?? string.Empty;
-            var starts = LineStarts(textValue, text.Lines);
             var (_, clipScrollY) = AccumulatedScroll(box.Parent);
             var top = box.ContentBox.Y - clipScrollY;
             var bottom = box.ContentBox.Bottom - clipScrollY;
-            var offset = y < top
-                ? 0
-                : y > bottom
-                    ? textValue.Length
-                    : HitTestTextLines(box, text.Lines, starts, text.Style, x, y);
+            int offset;
+
+            if (y < top)
+            {
+                offset = 0;
+            }
+            else if (y > bottom)
+            {
+                offset = textValue.Length;
+            }
+            else
+            {
+                var (lineIndex, column) = HitTestControlPoint(box, text, x, y);
+                offset = ControlOffsetFromColumn(text, lineIndex, column);
+            }
+
             _caretIndex = Math.Clamp(offset, 0, textValue.Length);
             selection.FocusOffset = _caretIndex;
             ResetCaretBlink();

@@ -1093,11 +1093,16 @@ public sealed unsafe class GLRenderer : IDisposable
         for (var i = 0; i < glyphs.Length; i++)
         {
             var glyph = glyphs[i];
+
+            // Keep every glyph at its exact shaped position. Rounding each
+            // glyph independently shifts glyphs whose rasterised vertical
+            // offsets differ by half a device pixel onto different baselines
+            // (visibly wavy text on HiDPI displays) and also disturbs kerning.
             AddTexturedQuad(
                 glyph.Texture,
                 new Rect(
-                    MathF.Round(rect.X + glyph.X),
-                    MathF.Round(rect.Y + glyph.Y),
+                    rect.X + glyph.X,
+                    rect.Y + glyph.Y,
                     glyph.Width,
                     glyph.Height),
                 new Vector2(glyph.U0, glyph.V0),

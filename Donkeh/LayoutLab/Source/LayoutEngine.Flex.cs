@@ -925,6 +925,13 @@ public sealed partial class LayoutEngine
             textWidth = layout.Size.Width;
             textIsSingleLine = layout.Lines.Length <= 1;
         }
+        else if (IsTextEntryControl(box.Node))
+        {
+            // Empty text controls still occupy one line box, matching the
+            // layout pass and keeping auto-height controls from collapsing.
+            textHeight = MathF.Max(0, style.ResolveLineHeight(in context));
+            textIsSingleLine = true;
+        }
 
         // A single-line text run and the inline children that follow it share
         // one line box, so the line consumes the text height instead of adding

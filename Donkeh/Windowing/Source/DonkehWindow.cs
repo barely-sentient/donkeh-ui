@@ -4119,7 +4119,8 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
     private TextStyle GetControlTextStyle(LayoutBox box, uint color)
     {
         var fontSize = box.Style.ResolveFontSize(in _lengthContext);
-        return box.Style.ToTextStyle(in _lengthContext, fontSize, color);
+        var context = _lengthContext.WithFontSize(fontSize).WithPercentBasis(fontSize);
+        return box.Style.ToTextStyle(in context, fontSize, color);
     }
 
     /// <summary>
@@ -4163,60 +4164,24 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
             return;
         }
 
-        // A freshly focused control may still have the previous frame's text
-        // block: an empty input shows its placeholder, for example. Always
-        // measure the live buffer so the click is never mapped to the
-        // placeholder string.
-        var lines = LayoutControlText(box, text);
+        // Hit-test the same lines, origin and wrapping the renderer painted.
+        // The old fallback re-wrapped the live buffer, which disagreed with the
+        // painted layout at soft-wrap boundaries and made clicks land a line off.
+        var layout = GetControlLayout(box);
 
-        if (lines is null || lines.Lines.Length == 0)
+        if (layout.Lines.Length == 0)
         {
             _caretIndex = 0;
             ResetCaretBlink();
             return;
         }
 
-        var starts = LineStarts(text, lines.Lines);
+        var (lineIndex, column) = HitTestControlPoint(box, layout, x, _mouseY);
         _caretIndex = Math.Clamp(
-            HitTestTextLines(box, lines.Lines, starts, lines.Style, x, _mouseY),
+            ControlOffsetFromColumn(layout, lineIndex, column),
             0,
             text.Length);
         ResetCaretBlink();
-    }
-
-    /// <summary>
-    /// Lays out a text control's working text with the same settings the layout
-    /// engine used for its box.
-    /// </summary>
-    /// <param name="box">The control's layout box.</param>
-    /// <param name="text">The working edit buffer.</param>
-    /// <returns>The wrapped layout, or <see langword="null"/> for an empty buffer.</returns>
-    /// <remarks>
-    /// This is the fallback used on the click path when the box still describes
-    /// the previous frame. It mirrors the argument order of the layout engine's
-    /// control text pass so wrapping and caret hit testing agree.
-    /// </remarks>
-    private TextLayout? LayoutControlText(LayoutBox box, string text)
-    {
-        if (text.Length == 0)
-        {
-            return null;
-        }
-
-        var color = box.Style.Color == ComputedStyle.CurrentColor
-            ? 0xFF212529u
-            : box.Style.Color;
-        var style = GetControlTextStyle(box, color);
-
-        return TextLayoutEngine.Layout(
-            text,
-            in style,
-            _measurer,
-            MathF.Max(0, box.ContentBox.Width),
-            box.Style.WhiteSpace,
-            box.Style.OverflowWrap,
-            box.Style.WebkitLineClamp,
-            box.Style.TextOverflow);
     }
 
     /// <summary>
@@ -4269,35 +4234,7 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
             return true;
         }
 
-        var color = box.Style.Color == ComputedStyle.CurrentColor
-            ? 0xFF212529u
-            : box.Style.Color;
-        var style = GetControlTextStyle(box, color);
-        var contentWidth = MathF.Max(0, box.ContentBox.Width);
-        var index = Math.Clamp(_caretIndex, 0, text.Length);
-        var prefix = TextLayoutEngine.Layout(
-            text[..index],
-            in style,
-            _measurer,
-            contentWidth,
-            box.Style.WhiteSpace,
-            box.Style.OverflowWrap,
-            box.Style.WebkitLineClamp,
-            box.Style.TextOverflow);
-        var currentLine = prefix.Lines.Length > 0 ? prefix.Lines.Length - 1 : 0;
-        var currentX = prefix.Lines.Length > 0
-            ? prefix.Lines[^1].X + prefix.Lines[^1].Width
-            : 0;
-        var desiredX = _caretDesiredX ?? currentX;
-        var layout = TextLayoutEngine.Layout(
-            text,
-            in style,
-            _measurer,
-            contentWidth,
-            box.Style.WhiteSpace,
-            box.Style.OverflowWrap,
-            box.Style.WebkitLineClamp,
-            box.Style.TextOverflow);
+        var layout = GetControlLayout(box);
 
         if (layout.Lines.Length == 0)
         {
@@ -4306,6 +4243,18 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
             return true;
         }
 
+        var index = Math.Clamp(_caretIndex, 0, text.Length);
+        var currentLayoutIndex = MapControlOffsetToLayout(
+            index,
+            text,
+            layout.Text ?? string.Empty,
+            placeholder: false);
+        var currentLine = FindControlLine(layout.Lines, currentLayoutIndex);
+        var currentLineInfo = layout.Lines[currentLine];
+        var currentColumn = MapSourceToColumn(currentLineInfo, currentLayoutIndex);
+        var style = layout.Style;
+        var currentX = currentLineInfo.X + MeasurePrefix(currentLineInfo.Text, currentColumn, in style);
+        var desiredX = _caretDesiredX ?? currentX;
         var targetLine = currentLine + (down ? 1 : -1);
         int target;
 
@@ -4328,13 +4277,14 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
         else
         {
             var line = layout.Lines[targetLine];
-            var starts = LineStarts(text, layout.Lines);
-            target = Math.Clamp(
-                starts[targetLine] + OffsetInLine(line.Text, desiredX - line.X, in style),
-                0,
-                text.Length);
+            var column = OffsetInLine(line.Text, desiredX - line.X, in style);
+            target = MapLayoutOffsetToControl(
+                MapColumnToSource(line, column),
+                text.Length,
+                layout.Text?.Length ?? text.Length);
         }
 
+        target = Math.Clamp(target, 0, text.Length);
         _caretDesiredX = desiredX;
 
         if (extend)
@@ -4443,31 +4393,7 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
             return true;
         }
 
-        var color = box.Style.Color == ComputedStyle.CurrentColor
-            ? 0xFF212529u
-            : box.Style.Color;
-        var style = GetControlTextStyle(box, color);
-        var contentWidth = MathF.Max(0, box.ContentBox.Width);
-        var index = Math.Clamp(_caretIndex, 0, text.Length);
-        var prefix = TextLayoutEngine.Layout(
-            text[..index],
-            in style,
-            _measurer,
-            contentWidth,
-            box.Style.WhiteSpace,
-            box.Style.OverflowWrap,
-            box.Style.WebkitLineClamp,
-            box.Style.TextOverflow);
-        var currentLine = prefix.Lines.Length > 0 ? prefix.Lines.Length - 1 : 0;
-        var layout = TextLayoutEngine.Layout(
-            text,
-            in style,
-            _measurer,
-            contentWidth,
-            box.Style.WhiteSpace,
-            box.Style.OverflowWrap,
-            box.Style.WebkitLineClamp,
-            box.Style.TextOverflow);
+        var layout = GetControlLayout(box);
 
         if (layout.Lines.Length == 0)
         {
@@ -4477,12 +4403,21 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
             return true;
         }
 
-        currentLine = Math.Clamp(currentLine, 0, layout.Lines.Length - 1);
-        var starts = LineStarts(text, layout.Lines);
+        var index = Math.Clamp(_caretIndex, 0, text.Length);
+        var layoutIndex = MapControlOffsetToLayout(
+            index,
+            text,
+            layout.Text ?? string.Empty,
+            placeholder: false);
+        var currentLine = FindControlLine(layout.Lines, layoutIndex);
         var line = layout.Lines[currentLine];
-        var target = toEnd
-            ? Math.Min(text.Length, starts[currentLine] + line.Text.Length)
-            : Math.Min(text.Length, starts[currentLine]);
+        var targetSource = toEnd
+            ? line.SourceStart + line.SourceLength
+            : line.SourceStart;
+        var target = Math.Clamp(
+            MapLayoutOffsetToControl(targetSource, text.Length, layout.Text?.Length ?? text.Length),
+            0,
+            text.Length);
 
         if (extend)
         {
@@ -4572,75 +4507,48 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
             return true;
         }
 
-        var color = box.Style.Color == ComputedStyle.CurrentColor
-            ? 0xFF212529u
-            : box.Style.Color;
-        var textStyle = GetControlTextStyle(box, color);
-        var (originX, originY) = ContentOrigin(box);
-        originX -= scrollX;
-        originY -= scrollY;
-        var contentWidth = MathF.Max(0, box.ContentBox.Width);
-        var contentHeight = MathF.Max(0, box.ContentBox.Height);
-        var lineHeight = box.Style.ResolveLineHeight(in _lengthContext);
+        var mapped = TryMapControlOffset(
+            box,
+            index,
+            out var layout,
+            out var lineIndex,
+            out var column,
+            out var origin);
+        var textStyle = layout.Style;
+        var clip = PaintedContentBox(box);
         float x;
         float y;
         float height;
 
-        if (_focused.Tag == "textarea")
+        if (!mapped)
         {
-            var layout = TextLayoutEngine.Layout(
-                text[..index],
-                in textStyle,
-                _measurer,
-                contentWidth,
-                box.Style.WhiteSpace,
-                box.Style.OverflowWrap,
-                box.Style.WebkitLineClamp,
-                box.Style.TextOverflow);
-
-            if (layout.Lines.Length == 0)
-            {
-                x = originX;
-                y = originY;
-                height = lineHeight;
-            }
-            else
-            {
-                var line = layout.Lines[^1];
-                x = originX + line.X + line.Width;
-                y = originY + line.Y;
-                height = line.Height;
-            }
+            x = clip.X;
+            y = clip.Y;
+            height = MathF.Max(1, textStyle.LineHeight);
         }
         else
         {
-            x = originX + _measurer.Measure(text.AsSpan(0, index), in textStyle).Width;
-            y = originY;
-            height = lineHeight;
+            var line = layout.Lines[lineIndex];
 
-            // Single-line form controls centre their line box inside the
-            // content box; the caret has to follow the glyphs.
-            if (_focused.Tag is "input" or "select")
-            {
-                float spare = contentHeight - lineHeight;
-
-                if (spare > 0)
-                {
-                    y += spare * 0.5f;
-                }
-            }
+            // Use the painted layout's line, origin and measured prefix. The
+            // prefix is measured in the same transformed line text that was
+            // drawn, so wrapping, alignment, padding, min-height/flex stretch
+            // and scrolling all land on the actual glyphs.
+            x = origin.X + line.X + MeasurePrefix(line.Text, column, in textStyle);
+            y = origin.Y + line.Y;
+            height = MathF.Max(1, line.Height);
         }
 
-        if (contentHeight > 0)
+        if (clip.Height > 0)
         {
-            height = MathF.Min(height, contentHeight);
+            height = MathF.Min(height, clip.Height);
         }
 
         height = MathF.Max(1, height);
 
-        var maxX = originX + MathF.Max(0, contentWidth - 1);
-        x = Math.Clamp(x, originX, maxX);
-        y = Math.Clamp(y, originY, originY + MathF.Max(0, contentHeight - height));
+        var maxX = clip.X + MathF.Max(0, clip.Width - 1);
+        x = Math.Clamp(x, clip.X, maxX);
+        y = Math.Clamp(y, clip.Y, clip.Y + MathF.Max(0, clip.Height - height));
 
         var width = MathF.Max(1, textStyle.FontSize * 0.07f);
         caret = new Rect(x, y, width, height);
@@ -9149,59 +9057,55 @@ public sealed partial class DonkehWindow : IDisposable, IDonkehHostWindow
             return;
         }
 
-        var color = box.Style.Color == ComputedStyle.CurrentColor
-            ? 0xFF212529u
-            : box.Style.Color;
-        var style = GetControlTextStyle(box, color);
         var contentWidth = MathF.Max(0, box.ContentBox.Width);
         var contentHeight = MathF.Max(0, box.ContentBox.Height);
         var index = Math.Clamp(_caretIndex, 0, text.Length);
+        var mapped = TryMapControlOffset(
+            box,
+            index,
+            out var controlLayout,
+            out var lineIndex,
+            out var column,
+            out var unusedOrigin);
+        var style = controlLayout.Style;
         var lineHeight = MathF.Max(1, style.LineHeight);
         var caretX = 0f;
         var caretY = 0f;
         var caretHeight = lineHeight;
+        var caretWidth = MathF.Max(1, style.FontSize * 0.07f);
 
-        if (text.Length > 0)
+        if (mapped)
         {
-            var prefix = TextLayoutEngine.Layout(
-                text[..index],
-                in style,
-                _measurer,
-                contentWidth,
-                box.Style.WhiteSpace,
-                box.Style.OverflowWrap,
-                box.Style.WebkitLineClamp,
-                box.Style.TextOverflow);
-
-            if (prefix.Lines.Length > 0)
-            {
-                var line = prefix.Lines[^1];
-                caretX = line.X + line.Width;
-                caretY = line.Y;
-                caretHeight = line.Height;
-            }
+            var line = controlLayout.Lines[lineIndex];
+            var unscrolled = box.TextOrigin;
+            caretX = unscrolled.X + line.X + MeasurePrefix(line.Text, column, in style) - box.PaddingBox.X;
+            caretY = unscrolled.Y + line.Y - box.PaddingBox.Y;
+            caretHeight = MathF.Max(1, line.Height);
         }
 
-        var caretWidth = MathF.Max(1, style.FontSize * 0.07f);
+        // Scroll offsets are measured from the padding box; keep the caret
+        // inside the content rectangle inset by padding.
+        var insetX = box.ContentBox.X - box.PaddingBox.X;
+        var insetY = box.ContentBox.Y - box.PaddingBox.Y;
         var scrollX = box.ScrollOffsetX;
         var scrollY = box.ScrollOffsetY;
 
-        if (caretX < scrollX)
+        if (caretX < scrollX + insetX)
         {
-            scrollX = MathF.Max(0, caretX - 1);
+            scrollX = MathF.Max(0, caretX - insetX);
         }
-        else if (caretX + caretWidth > scrollX + contentWidth)
+        else if (caretX + caretWidth > scrollX + insetX + contentWidth)
         {
-            scrollX = caretX + caretWidth - contentWidth + 1;
+            scrollX = caretX + caretWidth - insetX - contentWidth + 1;
         }
 
-        if (caretY < scrollY)
+        if (caretY < scrollY + insetY)
         {
-            scrollY = MathF.Max(0, caretY - 1);
+            scrollY = MathF.Max(0, caretY - insetY);
         }
-        else if (caretY + caretHeight > scrollY + contentHeight)
+        else if (caretY + caretHeight > scrollY + insetY + contentHeight)
         {
-            scrollY = caretY + caretHeight - contentHeight + 1;
+            scrollY = caretY + caretHeight - insetY - contentHeight + 1;
         }
 
         var maxX = MathF.Max(0, box.ScrollWidth - box.ClientWidth);

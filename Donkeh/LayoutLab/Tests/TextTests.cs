@@ -540,4 +540,95 @@ public class TextTests
         var layout = Bands("ab", _ => (10, 110), align: TextAlign.Center, direction: Direction.LeftToRight);
         Assert.Equal(10 + 40, layout.Lines[0].X, 3);
     }
+
+    // --------------------------------------------------------- source ranges
+
+    [Fact]
+    public void WrappedLinesRecordSourceSpansInTheOriginalText()
+    {
+        var text = "hello world again";
+        var layout = TextLayoutEngine.Layout(
+            text,
+            Style(whiteSpace: WhiteSpace.PreWrap),
+            FixedMeasurer.Instance,
+            60,
+            WhiteSpace.PreWrap,
+            OverflowWrap.Normal,
+            0,
+            TextOverflow.Clip);
+
+        Assert.Equal(3, layout.Lines.Length);
+        Assert.Equal("hello", layout.Lines[0].Text);
+        Assert.Equal("world", layout.Lines[1].Text);
+        Assert.Equal("again", layout.Lines[2].Text);
+        Assert.Equal(0, layout.Lines[0].SourceStart);
+        Assert.Equal(5, layout.Lines[0].SourceLength);
+        Assert.Equal(6, layout.Lines[1].SourceStart);
+        Assert.Equal(5, layout.Lines[1].SourceLength);
+        Assert.Equal(12, layout.Lines[2].SourceStart);
+        Assert.Equal(5, layout.Lines[2].SourceLength);
+    }
+
+    [Fact]
+    public void EmptyHardLinesGetTheirOwnSourceOffsets()
+    {
+        var layout = TextLayoutEngine.Layout(
+            "a\n\nb",
+            Style(whiteSpace: WhiteSpace.PreWrap),
+            FixedMeasurer.Instance,
+            1000,
+            WhiteSpace.PreWrap,
+            OverflowWrap.Normal,
+            0,
+            TextOverflow.Clip);
+
+        Assert.Equal(3, layout.Lines.Length);
+        Assert.Equal(0, layout.Lines[0].SourceStart);
+        Assert.Equal(1, layout.Lines[0].SourceLength);
+        Assert.Equal(2, layout.Lines[1].SourceStart);
+        Assert.Equal(0, layout.Lines[1].SourceLength);
+        Assert.Equal(3, layout.Lines[2].SourceStart);
+        Assert.Equal(1, layout.Lines[2].SourceLength);
+    }
+
+    [Fact]
+    public void TrailingNewlineEmitsAnEmptyLineAtTheBufferEnd()
+    {
+        var layout = TextLayoutEngine.Layout(
+            "a\n",
+            Style(whiteSpace: WhiteSpace.PreWrap),
+            FixedMeasurer.Instance,
+            1000,
+            WhiteSpace.PreWrap,
+            OverflowWrap.Normal,
+            0,
+            TextOverflow.Clip);
+
+        Assert.Equal(2, layout.Lines.Length);
+        Assert.Equal(2, layout.Lines[1].SourceStart);
+        Assert.Equal(0, layout.Lines[1].SourceLength);
+    }
+
+    [Fact]
+    public void CollapsedWhitespaceMapsDisplayedBoundariesBackToSource()
+    {
+        var layout = TextLayoutEngine.Layout(
+            "  a   b  ",
+            Style(whiteSpace: WhiteSpace.NoWrap),
+            FixedMeasurer.Instance,
+            1000,
+            WhiteSpace.NoWrap,
+            OverflowWrap.Normal,
+            0,
+            TextOverflow.Clip);
+
+        var line = Assert.Single(layout.Lines);
+        Assert.Equal("a b", line.Text);
+        Assert.NotNull(line.SourceMap);
+        Assert.Equal(0, line.SourceStart);
+        Assert.Equal(0, line.SourceMap![0]);
+        Assert.Equal(3, line.SourceMap[1]);
+        Assert.Equal(6, line.SourceMap[2]);
+        Assert.Equal(7, line.SourceMap[3]);
+    }
 }
